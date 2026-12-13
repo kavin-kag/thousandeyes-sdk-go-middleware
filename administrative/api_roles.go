@@ -11,6 +11,7 @@ package administrative
 
 import (
 	"bytes"
+	"context"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v4/client"
 	internalerror "github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/error"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/request"
@@ -20,15 +21,15 @@ import (
 	"strings"
 )
 
-
 // RolesAPIService RolesAPI service
 type RolesAPIService client.Service
 
 type ApiCreateRoleRequest struct {
-
-	ApiService *RolesAPIService
+	ApiService      *RolesAPIService
 	roleRequestBody *RoleRequestBody
-	aid *string
+	aid             *string
+	// options is a temporary CP-4716 integration. The generator should emit this field.
+	options client.CallOptions
 }
 
 func (r ApiCreateRoleRequest) RoleRequestBody(roleRequestBody RoleRequestBody) ApiCreateRoleRequest {
@@ -46,13 +47,53 @@ func (r ApiCreateRoleRequest) Execute() (*RoleDetail, *http.Response, error) {
 	return r.ApiService.CreateRoleExecute(r)
 }
 
+// ExecuteContext runs CreateRole with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiCreateRoleRequest) ExecuteContext(ctx context.Context) (*RoleDetail, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiCreateRoleRequest) WithContext(ctx context.Context) ApiCreateRoleRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiCreateRoleRequest) WithHeader(name, value string) ApiCreateRoleRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiCreateRoleRequest) WithHeaderValues(name string, values ...string) ApiCreateRoleRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiCreateRoleRequest) WithBearerToken(token string) ApiCreateRoleRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiCreateRoleRequest) WithContentType(contentType string) ApiCreateRoleRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiCreateRoleRequest) WithAccept(accept string) ApiCreateRoleRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 CreateRole Create role
 
 Creates a new role.
 
-
- @return ApiCreateRoleRequest
+	@return ApiCreateRoleRequest
 */
 func (a *RolesAPIService) CreateRole() ApiCreateRoleRequest {
 	return ApiCreateRoleRequest{
@@ -61,12 +102,13 @@ func (a *RolesAPIService) CreateRole() ApiCreateRoleRequest {
 }
 
 // Execute executes the request
-//  @return RoleDetail
+//
+//	@return RoleDetail
 func (a *RolesAPIService) CreateRoleExecute(r ApiCreateRoleRequest) (*RoleDetail, *http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodPost
-		localVarPostBody     interface{}
-		localVarReturnValue  *RoleDetail
+		localVarHTTPMethod  = http.MethodPost
+		localVarPostBody    interface{}
+		localVarReturnValue *RoleDetail
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -103,6 +145,13 @@ func (a *RolesAPIService) CreateRoleExecute(r ApiCreateRoleRequest) (*RoleDetail
 	// body params
 	localVarPostBody = r.roleRequestBody
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
@@ -150,7 +199,7 @@ func (a *RolesAPIService) CreateRoleExecute(r ApiCreateRoleRequest) (*RoleDetail
 	err = a.Client.Decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 	if err != nil {
 		newErr := &internalerror.GenericAPIError{
-			Body:  localVarBody,
+			Body:         localVarBody,
 			ErrorMessage: err.Error(),
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
@@ -160,10 +209,9 @@ func (a *RolesAPIService) CreateRoleExecute(r ApiCreateRoleRequest) (*RoleDetail
 }
 
 type ApiDeleteRoleRequest struct {
-
 	ApiService *RolesAPIService
-	id string
-	aid *string
+	id         string
+	aid        *string
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -181,21 +229,21 @@ DeleteRole Delete role
 
 Deletes a role using its ID. The user needs appropriate permissions to successfully call this operation.
 
- @param id The ID of the desired role.
- @return ApiDeleteRoleRequest
+	@param id The ID of the desired role.
+	@return ApiDeleteRoleRequest
 */
-func (a *RolesAPIService) DeleteRole(id string ) ApiDeleteRoleRequest {
+func (a *RolesAPIService) DeleteRole(id string) ApiDeleteRoleRequest {
 	return ApiDeleteRoleRequest{
 		ApiService: a,
-		id: id,
+		id:         id,
 	}
 }
 
 // Execute executes the request
 func (a *RolesAPIService) DeleteRoleExecute(r ApiDeleteRoleRequest) (*http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodDelete
-		localVarPostBody     interface{}
+		localVarHTTPMethod = http.MethodDelete
+		localVarPostBody   interface{}
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -276,10 +324,9 @@ func (a *RolesAPIService) DeleteRoleExecute(r ApiDeleteRoleRequest) (*http.Respo
 }
 
 type ApiGetRoleRequest struct {
-
 	ApiService *RolesAPIService
-	id string
-	aid *string
+	id         string
+	aid        *string
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -297,23 +344,24 @@ GetRole Retrieve role
 
 Returns detailed information about a role using its ID.
 
- @param id The ID of the desired role.
- @return ApiGetRoleRequest
+	@param id The ID of the desired role.
+	@return ApiGetRoleRequest
 */
-func (a *RolesAPIService) GetRole(id string ) ApiGetRoleRequest {
+func (a *RolesAPIService) GetRole(id string) ApiGetRoleRequest {
 	return ApiGetRoleRequest{
 		ApiService: a,
-		id: id,
+		id:         id,
 	}
 }
 
 // Execute executes the request
-//  @return RoleDetail
+//
+//	@return RoleDetail
 func (a *RolesAPIService) GetRoleExecute(r ApiGetRoleRequest) (*RoleDetail, *http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodGet
-		localVarPostBody     interface{}
-		localVarReturnValue  *RoleDetail
+		localVarHTTPMethod  = http.MethodGet
+		localVarPostBody    interface{}
+		localVarReturnValue *RoleDetail
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -393,7 +441,7 @@ func (a *RolesAPIService) GetRoleExecute(r ApiGetRoleRequest) (*RoleDetail, *htt
 	err = a.Client.Decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 	if err != nil {
 		newErr := &internalerror.GenericAPIError{
-			Body:  localVarBody,
+			Body:         localVarBody,
 			ErrorMessage: err.Error(),
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
@@ -403,9 +451,10 @@ func (a *RolesAPIService) GetRoleExecute(r ApiGetRoleRequest) (*RoleDetail, *htt
 }
 
 type ApiGetRolesRequest struct {
-
 	ApiService *RolesAPIService
-	aid *string
+	aid        *string
+	// options is a temporary CP-4716 integration. The generator should emit this field.
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -418,13 +467,53 @@ func (r ApiGetRolesRequest) Execute() (*Roles, *http.Response, error) {
 	return r.ApiService.GetRolesExecute(r)
 }
 
+// ExecuteContext runs GetRoles with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiGetRolesRequest) ExecuteContext(ctx context.Context) (*Roles, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetRolesRequest) WithContext(ctx context.Context) ApiGetRolesRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetRolesRequest) WithHeader(name, value string) ApiGetRolesRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetRolesRequest) WithHeaderValues(name string, values ...string) ApiGetRolesRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetRolesRequest) WithBearerToken(token string) ApiGetRolesRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetRolesRequest) WithContentType(contentType string) ApiGetRolesRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetRolesRequest) WithAccept(accept string) ApiGetRolesRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 GetRoles List roles
 
 Retrieves a list of defined roles visible to the current user.
 
-
- @return ApiGetRolesRequest
+	@return ApiGetRolesRequest
 */
 func (a *RolesAPIService) GetRoles() ApiGetRolesRequest {
 	return ApiGetRolesRequest{
@@ -433,12 +522,13 @@ func (a *RolesAPIService) GetRoles() ApiGetRolesRequest {
 }
 
 // Execute executes the request
-//  @return Roles
+//
+//	@return Roles
 func (a *RolesAPIService) GetRolesExecute(r ApiGetRolesRequest) (*Roles, *http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodGet
-		localVarPostBody     interface{}
-		localVarReturnValue  *Roles
+		localVarHTTPMethod  = http.MethodGet
+		localVarPostBody    interface{}
+		localVarReturnValue *Roles
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -470,6 +560,13 @@ func (a *RolesAPIService) GetRolesExecute(r ApiGetRolesRequest) (*Roles, *http.R
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
@@ -517,7 +614,7 @@ func (a *RolesAPIService) GetRolesExecute(r ApiGetRolesRequest) (*Roles, *http.R
 	err = a.Client.Decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 	if err != nil {
 		newErr := &internalerror.GenericAPIError{
-			Body:  localVarBody,
+			Body:         localVarBody,
 			ErrorMessage: err.Error(),
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
@@ -527,11 +624,10 @@ func (a *RolesAPIService) GetRolesExecute(r ApiGetRolesRequest) (*Roles, *http.R
 }
 
 type ApiUpdateRoleRequest struct {
-
-	ApiService *RolesAPIService
-	id string
+	ApiService      *RolesAPIService
+	id              string
 	roleRequestBody *RoleRequestBody
-	aid *string
+	aid             *string
 }
 
 func (r ApiUpdateRoleRequest) RoleRequestBody(roleRequestBody RoleRequestBody) ApiUpdateRoleRequest {
@@ -554,27 +650,28 @@ UpdateRole Update role
 
 Updates a user-defined role using its ID.
 
-When updating a role, the following applies: 
-* The full list of permissions must be sent, This operation does not support delta-based grant or revoking of permissions. 
+When updating a role, the following applies:
+* The full list of permissions must be sent, This operation does not support delta-based grant or revoking of permissions.
 * Permission definitions and details can be obtained from the Permissions operation.
 
- @param id The ID of the desired role.
- @return ApiUpdateRoleRequest
+	@param id The ID of the desired role.
+	@return ApiUpdateRoleRequest
 */
-func (a *RolesAPIService) UpdateRole(id string ) ApiUpdateRoleRequest {
+func (a *RolesAPIService) UpdateRole(id string) ApiUpdateRoleRequest {
 	return ApiUpdateRoleRequest{
 		ApiService: a,
-		id: id,
+		id:         id,
 	}
 }
 
 // Execute executes the request
-//  @return RoleDetail
+//
+//	@return RoleDetail
 func (a *RolesAPIService) UpdateRoleExecute(r ApiUpdateRoleRequest) (*RoleDetail, *http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodPut
-		localVarPostBody     interface{}
-		localVarReturnValue  *RoleDetail
+		localVarHTTPMethod  = http.MethodPut
+		localVarPostBody    interface{}
+		localVarReturnValue *RoleDetail
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -659,7 +756,7 @@ func (a *RolesAPIService) UpdateRoleExecute(r ApiUpdateRoleRequest) (*RoleDetail
 	err = a.Client.Decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 	if err != nil {
 		newErr := &internalerror.GenericAPIError{
-			Body:  localVarBody,
+			Body:         localVarBody,
 			ErrorMessage: err.Error(),
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr

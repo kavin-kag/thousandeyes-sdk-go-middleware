@@ -14,8 +14,8 @@ import (
 	"context"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v4/client"
 	internalerror "github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/error"
-	"github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/request"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/pagination"
+	"github.com/thousandeyes/thousandeyes-sdk-go/v4/internal/request"
 	"io"
 	"iter"
 	"net/http"
@@ -23,20 +23,19 @@ import (
 	"time"
 )
 
-
 // UserEventsAPIService UserEventsAPI service
 type UserEventsAPIService client.Service
 
 type ApiGetUserEventsRequest struct {
-
-	ApiService *UserEventsAPIService
-	aid *string
+	ApiService          *UserEventsAPIService
+	aid                 *string
 	useAllPermittedAids *bool
-	window *string
-	startDate *time.Time
-	endDate *time.Time
-	cursor *string
-	ctx context.Context
+	window              *string
+	startDate           *time.Time
+	endDate             *time.Time
+	cursor              *string
+	// options is a temporary CP-4716 integration. The generator should emit this field.
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -80,8 +79,43 @@ func (r ApiGetUserEventsRequest) Execute() (*AuditUserEvents, *http.Response, er
 }
 
 func (r ApiGetUserEventsRequest) ExecuteContext(ctx context.Context) (*AuditUserEvents, *http.Response, error) {
-	r.ctx = ctx
-	return r.Execute()
+	return r.WithContext(ctx).Execute()
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetUserEventsRequest) WithContext(ctx context.Context) ApiGetUserEventsRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetUserEventsRequest) WithHeader(name, value string) ApiGetUserEventsRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetUserEventsRequest) WithHeaderValues(name string, values ...string) ApiGetUserEventsRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetUserEventsRequest) WithBearerToken(token string) ApiGetUserEventsRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetUserEventsRequest) WithContentType(contentType string) ApiGetUserEventsRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetUserEventsRequest) WithAccept(accept string) ApiGetUserEventsRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
 }
 
 func (r ApiGetUserEventsRequest) Paginated() *pagination.Pager[AuditUserEvents] {
@@ -122,14 +156,13 @@ func (r ApiGetUserEventsRequest) All(ctx context.Context) iter.Seq2[UserEvent, e
 /*
 GetUserEvents List activity log events
 
-Returns a list of activity log events in the current account group. 
+Returns a list of activity log events in the current account group.
 
 If `useAllPermittedAids=true` query parameter is passed and the user has permission `View activity log for all users in account group` the logs returned include events across all the account groups they belong to.
 
 For more information about changing the account group context, see [Account Context](https://developer.thousandeyes.com/v7/#/accountcontext).
 
-
- @return ApiGetUserEventsRequest
+	@return ApiGetUserEventsRequest
 */
 func (a *UserEventsAPIService) GetUserEvents() ApiGetUserEventsRequest {
 	return ApiGetUserEventsRequest{
@@ -138,12 +171,13 @@ func (a *UserEventsAPIService) GetUserEvents() ApiGetUserEventsRequest {
 }
 
 // Execute executes the request
-//  @return AuditUserEvents
+//
+//	@return AuditUserEvents
 func (a *UserEventsAPIService) GetUserEventsExecute(r ApiGetUserEventsRequest) (*AuditUserEvents, *http.Response, error) {
 	var (
-		localVarHTTPMethod   = http.MethodGet
-		localVarPostBody     interface{}
-		localVarReturnValue  *AuditUserEvents
+		localVarHTTPMethod  = http.MethodGet
+		localVarPostBody    interface{}
+		localVarReturnValue *AuditUserEvents
 	)
 
 	localBasePath := a.Client.GetConfig().ServerURL
@@ -196,9 +230,12 @@ func (a *UserEventsAPIService) GetUserEventsExecute(r ApiGetUserEventsRequest) (
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
-
-	if r.ctx != nil {
-		req = req.WithContext(r.ctx)
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
 	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
@@ -243,7 +280,7 @@ func (a *UserEventsAPIService) GetUserEventsExecute(r ApiGetUserEventsRequest) (
 	err = a.Client.Decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 	if err != nil {
 		newErr := &internalerror.GenericAPIError{
-			Body:  localVarBody,
+			Body:         localVarBody,
 			ErrorMessage: err.Error(),
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr

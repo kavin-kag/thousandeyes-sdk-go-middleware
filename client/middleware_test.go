@@ -1,0 +1,535 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type orderHook struct {
+	name  string
+	order *[]string
+	mu    *sync.Mutex
+}
+
+func (h orderHook) Request(*http.Request) error {
+	h.mu.Lock()
+	*h.order = append(*h.order, h.name+" request")
+	h.mu.Unlock()
+	return nil
+}
+
+func (h orderHook) Response(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+	h.mu.Lock()
+	*h.order = append(*h.order, h.name+" response")
+	h.mu.Unlock()
+	return resp, err
+}
+
+func TestMiddlewareOrderAndSingleAttempt(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := NewConfiguration().WithServerUrl(server.URL)
+	cfg.HTTPClient = server.Client()
+	for _, name := range []string{"A", "B", "C"} {
+		cfg.WithMiddleware(orderHook{name: name, order: &order, mu: &mu})
+	}
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/once", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hits != 1 {
+		t.Fatalf("server hits = %d, want 1", hits)
+	}
+	want := []string{"A request", "B request", "C request", "C response", "B response", "A response"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+}
+
+func TestRedirectInvokesMiddlewareOnceAndStripsAuthorization(t *testing.T) {
+	var middlewareCalls atomic.Int32
+	var targetAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(target.Close)
+	targetURL, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 127.0.0.1 and localhost are different hosts, so Go strips Authorization.
+	// Different ports of the same host are treated as the same site.
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:"+targetURL.Port()+"/landed", http.StatusFound)
+	}))
+	t.Cleanup(source.Close)
+
+	cfg := NewConfiguration().WithAuthToken("redirect-secret")
+	cfg.HTTPClient = &http.Client{}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error {
+			middlewareCalls.Add(1)
+			return nil
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(source.URL+"/start", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := middlewareCalls.Load(); got != 1 {
+		t.Fatalf("middleware calls = %d, want 1", got)
+	}
+	if targetAuth != "" {
+		t.Fatalf("untrusted redirect received Authorization %q", targetAuth)
+	}
+	if strings.Contains(targetAuth, "redirect-secret") {
+		t.Fatal("bearer token leaked to redirect target")
+	}
+}
+
+func TestRetryInvokesMiddlewareOnFreshRequest(t *testing.T) {
+	var hits int
+	var headerCounts []int
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		headerCounts = append(headerCounts, len(r.Header.Values("X-Attempt")))
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		if hits == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			r.Header.Add("X-Attempt", "once")
+			return nil
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/retry", http.MethodPost, "same-body", map[string]string{"Content-Type": "text/plain"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hits != 2 {
+		t.Fatalf("attempts = %d, want 2", hits)
+	}
+	if headerCounts[0] != 1 || headerCounts[1] != 1 {
+		t.Fatalf("X-Attempt counts = %v, want [1 1]", headerCounts)
+	}
+	if bodies[0] != "same-body" || bodies[1] != "same-body" {
+		t.Fatalf("bodies = %q, want same-body twice", bodies)
+	}
+}
+
+func TestReplacingHTTPClientSkipsSDKRetry(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"title":"slow down"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	api.GetConfig().HTTPClient = server.Client()
+
+	req, err := api.PrepareRequest(server.URL+"/limited", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("call took %s, want no retry wait", time.Since(start))
+	}
+}
+
+func TestClientsDoNotStackMiddlewareOrRetries(t *testing.T) {
+	var mu sync.Mutex
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		attempt := hits
+		mu.Unlock()
+		if attempt%2 == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	httpClient := server.Client()
+	baseTransport := httpClient.Transport
+	cfg := NewConfiguration()
+	cfg.HTTPClient = httpClient
+	var calls atomic.Int32
+	cfg.WithMiddleware(MiddlewareFuncs{RequestFunc: func(*http.Request) error {
+		calls.Add(1)
+		return nil
+	}})
+	first := NewAPIClient(cfg)
+	second := NewAPIClient(cfg)
+	if cfg.HTTPClient.Transport != baseTransport {
+		t.Fatal("NewAPIClient changed the caller transport")
+	}
+	for _, api := range []*APIClient{first, second} {
+		mu.Lock()
+		before := hits
+		mu.Unlock()
+		req, err := api.PrepareRequest(server.URL+"/stack", http.MethodGet, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := api.CallAPI(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		mu.Lock()
+		got := hits - before
+		mu.Unlock()
+		if got != 2 {
+			t.Fatalf("attempts for one client = %d, want 2", got)
+		}
+	}
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("middleware calls = %d, want 4", got)
+	}
+}
+
+type closeCounter struct {
+	closed atomic.Int32
+	body   string
+}
+
+func (c *closeCounter) Read(p []byte) (int, error) {
+	if c.body == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, c.body)
+	c.body = c.body[n:]
+	return n, nil
+}
+
+func (c *closeCounter) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func TestRequestHookErrorSkipsTransportAndPreservesError(t *testing.T) {
+	requestErr := errors.New("stop before send")
+	unwindErr := errors.New("unwind failed")
+	var transportHits atomic.Int32
+	var third atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transportHits.Add(1)
+	}))
+	t.Cleanup(server.Close)
+
+	logicalBody := &closeCounter{body: "unsent"}
+	attemptBody := &closeCounter{body: "unsent"}
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, unwindErr
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error { return requestErr },
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error {
+			third.Store(true)
+			return nil
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/nope", logicalBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		return attemptBody, nil
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("expected no response")
+	}
+	if !errors.Is(err, requestErr) {
+		t.Fatalf("error = %v, want request hook error", err)
+	}
+	if !strings.Contains(err.Error(), unwindErr.Error()) {
+		t.Fatalf("error = %v, want unwind error preserved", err)
+	}
+	if transportHits.Load() != 0 {
+		t.Fatal("transport ran after request hook failure")
+	}
+	if third.Load() {
+		t.Fatal("later request hook ran")
+	}
+	if got := attemptBody.closed.Load(); got != 1 {
+		t.Fatalf("attempt body close count = %d, want 1", got)
+	}
+	if got := logicalBody.closed.Load(); got != 1 {
+		t.Fatalf("logical body close count = %d, want 1", got)
+	}
+}
+
+func TestResponseHookErrorDoesNotRetry(t *testing.T) {
+	hookErr := errors.New("response hook failed")
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.CallAPI(req)
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v, want hook error", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestCancellationBeforeAndDuringRetryWait(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	var startOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		startOnce.Do(func() { close(started) })
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := api.PrepareRequest(server.URL+"/early", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = req.WithContext(canceled)
+	if _, err := api.CallAPI(req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("early error = %v, want canceled", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("canceled context reached the server")
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	req, err = api.PrepareRequest(server.URL+"/wait", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = req.WithContext(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry wait did not start")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("wait error = %v, want canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation during retry wait did not return")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
+	}
+}
+
+func TestDeadlineDuringExecution(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, err := api.PrepareRequest(server.URL+"/deadline", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = req.WithContext(ctx)
+	_, err = api.CallAPI(req)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want deadline", err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("request never reached the server")
+	}
+}
+
+func TestDebugLogRedactsBearerToken(t *testing.T) {
+	const token = "debug-bearer-secret"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(server.Close)
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	cfg := NewConfiguration().WithAuthToken(token)
+	cfg.Debug = true
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/debug", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	logged := buf.String()
+	if strings.Contains(logged, token) {
+		t.Fatalf("debug log contains bearer token:\n%s", logged)
+	}
+	if !strings.Contains(logged, "Authorization: [REDACTED]") {
+		t.Fatalf("debug log missing redacted authorization:\n%s", logged)
+	}
+}
+
+func TestConcurrentCallsAreIsolated(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" || r.Header.Get("X-Request-ID") == "" {
+			http.Error(w, "missing", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("X-Echo-ID", r.Header.Get("X-Request-ID"))
+		w.Header().Set("X-Echo-Auth", r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := strings.Repeat("id", i+1)
+			token := strings.Repeat("tok", i+1)
+			req, err := api.PrepareRequest(server.URL+"/concurrent", http.MethodGet, nil, map[string]string{
+				"X-Request-ID":  id,
+				"Authorization": "Bearer " + token,
+			}, nil, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp, err := api.CallAPI(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.Header.Get("X-Echo-ID") != id || resp.Header.Get("X-Echo-Auth") != "Bearer "+token {
+				errCh <- errors.New("response echoed another call")
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -14,9 +13,16 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-retryablehttp"
 )
+
+// sdkOwnedClients records HTTP clients installed by NewAPIClient.
+// A later NewAPIClient reuses an owned client instead of stacking another one.
+var sdkOwnedClients sync.Map
 
 const sensitiveFieldPattern = `(?:password|secret(?:[_-]?key)?|api[_-]?key|` +
 	`(?:access|refresh|bearer|auth|account|api)?[_-]?token|` +
@@ -36,6 +42,21 @@ var (
 type APIClient struct {
 	cfg    *Configuration
 	Common Service // Reuse a single struct instead of allocating one for each service on the heap.
+
+	// attemptClient performs a single HTTP attempt, including redirects.
+	// It is never written back to Configuration.
+	attemptClient *http.Client
+	// configuredHTTPClient is the HTTP client present on Configuration at
+	// construction. Replacing Configuration.HTTPClient afterwards selects that
+	// client for one attempt and skips the SDK retry loop, matching callers
+	// that install their own transport after NewAPIClient.
+	configuredHTTPClient *http.Client
+	retryMax             int
+	retryWaitMin         time.Duration
+	retryWaitMax         time.Duration
+
+	mu         sync.Mutex
+	middleware []Middleware
 }
 
 type Service struct {
@@ -56,15 +77,47 @@ func NewRetryAPIClient(httpClient *http.Client) *http.Client {
 }
 
 // NewAPIClient creates a new API client.
-// optionally a custom http.Client to allow for advanced features such as caching.
+// A custom HTTP client may be set on cfg.HTTPClient before this call.
+// Its Transport, CheckRedirect, Jar, and Timeout are reused and not wrapped.
+// NewAPIClient stores a distinct *http.Client on the configuration so a later
+// replacement of HTTPClient is visible. That replacement is used for one
+// attempt and does not run the SDK retry loop. A second NewAPIClient on the
+// same configuration reuses the installed client and does not stack retries.
+// The caller's original *http.Client value is left unchanged.
 func NewAPIClient(cfg *Configuration) *APIClient {
-	cfg.HTTPClient = NewRetryAPIClient(cfg.HTTPClient)
-
 	c := new(APIClient)
 	c.cfg = cfg
+	c.attemptClient = installHTTPClient(cfg)
+	c.configuredHTTPClient = c.attemptClient
+	c.retryMax = defaultRetryMax
+	c.retryWaitMin = defaultRetryWaitMin
+	c.retryWaitMax = defaultRetryWaitMax
+	c.middleware = cfg.middlewareSnapshot()
 	c.Common.Client = c
-
 	return c
+}
+
+func installHTTPClient(cfg *Configuration) *http.Client {
+	cfg.mu.Lock()
+	defer cfg.mu.Unlock()
+	if cfg.HTTPClient != nil {
+		if _, owned := sdkOwnedClients.Load(cfg.HTTPClient); owned {
+			return cfg.HTTPClient
+		}
+	}
+	base := cfg.HTTPClient
+	if base == nil {
+		base = cleanhttp.DefaultPooledClient()
+	}
+	owned := cloneHTTPClient(base)
+	sdkOwnedClients.Store(owned, struct{}{})
+	cfg.HTTPClient = owned
+	return owned
+}
+
+func cloneHTTPClient(base *http.Client) *http.Client {
+	cloned := *base
+	return &cloned
 }
 
 // GetConfig Allow modification of underlying config for alternate implementations and testing
@@ -73,28 +126,11 @@ func (c *APIClient) GetConfig() *Configuration {
 	return c.cfg
 }
 
-// CallAPI do the request.
+// CallAPI executes one logical API call.
+// Middleware runs once per SDK attempt. HTTP redirects stay inside that attempt
+// and do not run middleware again. Each retry clones a fresh request.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
-	if c.cfg.Debug {
-		dump, err := dumpRedactedRequest(request)
-		if err != nil {
-			log.Printf("failed to dump request for debug logging: %v", err)
-		} else {
-			log.Printf("\n%s\n", string(dump))
-		}
-	}
-
-	resp, err := c.cfg.HTTPClient.Do(request)
-
-	if c.cfg.Debug && resp != nil {
-		dump, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			return resp, err
-		}
-		log.Printf("\n%s\n", string(redactSensitiveData(dump)))
-	}
-
-	return resp, err
+	return c.executeLogicalRequest(request)
 }
 
 func redactSensitiveData(dump []byte) []byte {
@@ -211,9 +247,10 @@ func (c *APIClient) PrepareRequest(
 	// Add the user agent to the request.
 	localVarRequest.Header.Add("User-Agent", c.cfg.BuildUserAgent())
 
-	// Bearer Authentication
-	if c.cfg.AuthToken != "" {
-		localVarRequest.Header.Add("Authorization", "Bearer "+c.cfg.AuthToken)
+	// Bearer Authentication. A header already set by the caller is left unchanged
+	// so per-call authorization is not duplicated with the configured token.
+	if c.cfg.AuthToken != "" && localVarRequest.Header.Get("Authorization") == "" {
+		localVarRequest.Header.Set("Authorization", "Bearer "+c.cfg.AuthToken)
 	}
 
 	if c.cfg.Context != nil {

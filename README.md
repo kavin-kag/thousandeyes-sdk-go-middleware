@@ -184,6 +184,110 @@ The pager rejects `_links.next` continuations with missing, empty, duplicate,
 or previously seen cursor values instead of silently looping or restarting
 pagination.
 
+### Per-call options
+
+Per-call options apply to one API call. They do not change `client.Configuration`.
+The shared runtime is available to every operation through `client.CallOptions`
+and `client.ApplyCallOptions`. Until the generator emits the methods below,
+only these operations expose them directly:
+
+- `administrative.ApiGetRolesRequest` (GET)
+- `administrative.ApiCreateRoleRequest` (request body)
+- `administrative.ApiGetUserEventsRequest` (cursor pagination, `ExecuteContext`, `Paginated`, and `All`)
+
+```go
+requestID := "req-123"
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+
+roles, response, err := rolesAPI.GetRoles().
+	WithContext(ctx).
+	WithHeader("X-Request-ID", requestID).
+	WithBearerToken(os.Getenv("TE_TOKEN")).
+	WithAccept("application/json").
+	Execute()
+```
+
+`WithContext` covers the HTTP attempt, SDK retries, and the wait between retries.
+Canceling it stops another attempt. When no per-call context is set, the client
+uses `Configuration.Context`. `ExecuteContext` on the operations above is the
+same as `WithContext(ctx).Execute()`.
+
+`WithHeader` and `WithHeaderValues` replace a header. Names match
+case-insensitively, so `X-Request-ID` and `x-request-id` are one header.
+Unrelated generated headers stay in place. `WithContentType` and `WithAccept`
+are header overrides. They are accepted only when every media type is one the
+operation declares. Parameters such as `charset` and `q` are allowed, so
+`application/json; charset=utf-8` matches a JSON operation. An incompatible or
+syntactically invalid value returns an error and does not open a connection.
+
+Authorization precedence is:
+
+1. `WithBearerToken`
+2. a per-call `Authorization` header
+3. `Configuration.AuthToken`
+
+Setting both a bearer-token override and a per-call `Authorization` header
+returns `client.ErrAuthConflict` before the request is sent. The error does not
+contain the token. The client sends one `Authorization` header, not a duplicate.
+
+`Paginated` and `All` copy these options onto every page. The context passed to
+`NextPage` or `All` replaces the builder context for that page fetch.
+
+### Middleware
+
+Register middleware on the configuration or on one client:
+
+```go
+requestID := "req-123"
+cfg.WithMiddleware(client.MiddlewareFuncs{
+	RequestFunc: func(req *http.Request) error {
+		req.Header.Set("X-Request-ID", requestID)
+		return nil
+	},
+	ResponseFunc: func(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+		if resp != nil {
+			_, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit)
+			if peekErr != nil {
+				return resp, peekErr
+			}
+		}
+		return resp, err
+	},
+})
+apiClient := client.NewAPIClient(cfg)
+```
+
+Request hooks run in registration order. Response hooks run in reverse order,
+including transport failures. Hooks run once per SDK attempt, including each
+retry, on a new request clone. A redirect inside one attempt does not run them
+again, and the client does not put `Authorization` back after Go removes it
+for an untrusted host.
+
+`NewAPIClient` copies the hook list. It does not wrap the caller's `Transport`.
+It stores a distinct `*http.Client` that shares that transport, redirect
+policy, cookie jar, and timeout. Creating another client from the same
+configuration reuses that client and does not stack retries or hooks.
+Replacing `Configuration.HTTPClient` afterwards selects the replacement for a
+single attempt and skips the SDK retry loop. `Use` adds hooks to one client.
+
+A request hook error skips later request hooks, does not call the transport,
+and does not retry. Response hooks then run, in reverse order, only for hooks
+whose request hook completed. The original error is still returned if an unwind
+hook fails. The SDK closes the unsent body; hooks must not close it.
+
+Return the response-hook error argument unchanged to keep the normal retry
+decision. Any other non-nil error ends the call. Hooks that read a response
+body must restore it. `PeekResponseBody` does that up to `DefaultPeekLimit`.
+Application middleware is responsible for not logging its own secrets. SDK
+debug logging redacts `Authorization` and other credential headers.
+
+The logical order is generated parameters, generated headers, per-call context
+and headers, authentication override, media-type validation, request
+construction, request middleware, one HTTP attempt, response middleware, the
+retry decision, then response decoding. Middleware may change `Content-Type`
+or `Accept` after validation. Those later changes are not validated again.
+
 ### Errors and retries
 
 Generated `Execute` methods return a decoded model, an `*http.Response`, and an
