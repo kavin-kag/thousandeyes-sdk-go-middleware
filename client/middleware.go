@@ -47,10 +47,12 @@ func (e *middlewareHalt) Unwrap() error {
 // order only for hooks whose Request completed. The original Request error is
 // preserved: errors.Is reports it even if an unwind hook also fails.
 //
-// Response may replace the response when it returns a nil error. The caller
-// receives that response, and the SDK treats the attempt as successful.
-// Return the error argument unchanged to keep the SDK retry decision. Any
-// other non-nil error stops retries. errors.Is reports that error.
+// Response may replace the response and the error. Every response hook runs,
+// in reverse registration order, including when a hook returns a new error.
+// Each hook receives the response and error returned by the hook closer to
+// the transport. Return the error argument unchanged to keep the SDK retry
+// decision. When the error that leaves the chain is a non-nil error a hook
+// introduced, the SDK does not retry. errors.Is reports that error.
 //
 // Through the SDK HTTP client, CallAPI returns a nil response for that new
 // error. net/http discards a response paired with a RoundTrip error, so the
@@ -161,15 +163,19 @@ func unwindRequestHooks(chain []Middleware, req *http.Request, reqErr error) err
 }
 
 func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response, err error) (*http.Response, error, bool) {
+	// Unlike a request-hook failure, a new response error does not skip the
+	// remaining hooks. Registration order A, B, C still finishes C, B, A.
+	// The error that leaves this chain is the one the retry layer sees.
+	hookError := false
 	for i := len(chain) - 1; i >= 0; i-- {
+		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
-		introduced := nextErr != nil && nextErr != err
-		resp, err = nextResp, nextErr
-		if introduced {
-			return resp, err, true
+		if nextErr != nil && nextErr != inErr {
+			hookError = true
 		}
+		resp, err = nextResp, nextErr
 	}
-	return resp, err, false
+	return resp, err, hookError && err != nil
 }
 
 func (c *APIClient) logRequest(req *http.Request) {

@@ -446,6 +446,190 @@ func TestRequestHookErrorSkipsTransportAndPreservesError(t *testing.T) {
 	}
 }
 
+func TestResponseHookErrorStillRunsRemainingHooks(t *testing.T) {
+	hookErr := errors.New("from C")
+	var mu sync.Mutex
+	var order []string
+	var seenByB, seenByA error
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	record := func(name string, got *error, fail bool) MiddlewareFuncs {
+		return MiddlewareFuncs{
+			RequestFunc: func(*http.Request) error {
+				mu.Lock()
+				order = append(order, name+" request")
+				mu.Unlock()
+				return nil
+			},
+			ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+				mu.Lock()
+				order = append(order, name+" response")
+				mu.Unlock()
+				if got != nil {
+					*got = err
+				}
+				if fail {
+					return resp, hookErr
+				}
+				return resp, err
+			},
+		}
+	}
+	cfg.WithMiddleware(record("A", &seenByA, false))
+	cfg.WithMiddleware(record("B", &seenByB, false))
+	cfg.WithMiddleware(record("C", nil, true))
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returns no response when the hook chain leaves a new error")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v, want C's error", err)
+	}
+	if seenByB != hookErr || seenByA != hookErr {
+		t.Fatalf("B saw %v, A saw %v, want both to see C's error", seenByB, seenByA)
+	}
+	want := []string{"A request", "B request", "C request", "C response", "B response", "A response"}
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
+	}
+}
+
+func TestLaterResponseHookCanReplaceAnEarlierHookError(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	hookErr := errors.New("from C")
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.Retry = fastRetry(1)
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if hits.Load() >= 1 && err != hookErr {
+				t.Errorf("first-registered hook saw %v, want C's error", err)
+			}
+			return resp, nil
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/replace", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hits.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2 after the later hook cleared the error", hits.Load())
+	}
+}
+
+func TestResponseHooksRunInReverseOnAPIAndTransportErrors(t *testing.T) {
+	t.Run("api error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(server.Close)
+		order := runOrderedHooks(t, server.Client(), server.URL+"/api-error", func(resp *http.Response, err error) {
+			if err != nil || resp == nil || resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("hook saw %v, %v, want 500 and no error", resp, err)
+			}
+		})
+		assertHookOrder(t, order)
+	})
+	t.Run("transport error", func(t *testing.T) {
+		dialErr := errors.New("connection reset by peer")
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, dialErr
+		})}
+		order := runOrderedHooks(t, client, "http://example.invalid/down", func(resp *http.Response, err error) {
+			if resp != nil || !errors.Is(err, dialErr) {
+				t.Fatalf("hook saw %v, %v, want the transport error", resp, err)
+			}
+		})
+		assertHookOrder(t, order)
+	})
+}
+
+func runOrderedHooks(t *testing.T, httpClient *http.Client, rawURL string, check func(*http.Response, error)) []string {
+	t.Helper()
+	var mu sync.Mutex
+	var order []string
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = httpClient
+	for _, name := range []string{"A", "B", "C"} {
+		hookName := name
+		cfg.WithMiddleware(MiddlewareFuncs{
+			RequestFunc: func(*http.Request) error {
+				mu.Lock()
+				order = append(order, hookName+" request")
+				mu.Unlock()
+				return nil
+			},
+			ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+				mu.Lock()
+				order = append(order, hookName+" response")
+				mu.Unlock()
+				check(resp, err)
+				return resp, err
+			},
+		})
+	}
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !strings.Contains(rawURL, "example.invalid") && err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]string(nil), order...)
+}
+
+func assertHookOrder(t *testing.T, order []string) {
+	t.Helper()
+	want := []string{"A request", "B request", "C request", "C response", "B response", "A response"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+}
+
 func TestResponseHookErrorDoesNotRetry(t *testing.T) {
 	hookErr := errors.New("response hook failed")
 	var hits atomic.Int32

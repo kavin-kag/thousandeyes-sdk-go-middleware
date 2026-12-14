@@ -280,8 +280,12 @@ whose request hook completed. The original error is still returned if an unwind
 hook fails. The SDK closes the unsent body; hooks must not close it.
 
 Return the response-hook error argument unchanged to keep the normal retry
-decision. Any other non-nil error stops retries, and `errors.Is` still reports
-that error. A nil error can carry a replacement response, which the caller
+decision. Any other non-nil error can stop retries, and `errors.Is` still reports
+that error. A new error does not skip the remaining response hooks: they still
+run in reverse order, and each receives the response and error returned by the
+hook closer to the transport. The hook registered first runs last and can
+replace that result. Retries stop when the error that leaves the chain is a
+non-nil error a hook introduced. A nil error can carry a replacement response, which the caller
 receives and which the SDK treats as a successful attempt. Through the SDK HTTP
 client, a new response-hook error comes back with a nil response: `net/http`
 discards a response paired with a transport error, and the SDK closes that body
