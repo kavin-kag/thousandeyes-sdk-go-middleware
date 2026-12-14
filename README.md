@@ -187,39 +187,49 @@ pagination.
 ### Per-call options
 
 Per-call options apply to one API call. They do not change `client.Configuration`.
-The shared runtime is available to every operation through `client.CallOptions`
-and `client.ApplyCallOptions`. Until the generator emits the methods below,
-only these operations expose them directly:
-
-- `administrative.ApiGetRolesRequest` (GET)
-- `administrative.ApiCreateRoleRequest` (request body)
-- `administrative.ApiGetUserEventsRequest` (cursor pagination, `ExecuteContext`, `Paginated`, and `All`)
+The shared runtime is `client.CallOptions`, `client.ApplyCallOptions`, and
+`client.OperationMedia`. Generated request builders do not expose these options
+yet. The SDK generator will emit the per-operation methods, and that generated
+output still needs its own validation.
 
 ```go
 requestID := "req-123"
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 defer cancel()
 
-roles, response, err := rolesAPI.GetRoles().
+req, err := apiClient.PrepareRequest(
+	"https://api.thousandeyes.com/v7/roles",
+	http.MethodGet,
+	nil,
+	nil,
+	nil,
+	nil,
+)
+req, err = client.ApplyCallOptions(req, client.CallOptions{}.
 	WithContext(ctx).
 	WithHeader("X-Request-ID", requestID).
 	WithBearerToken(os.Getenv("TE_TOKEN")).
-	WithAccept("application/json").
-	Execute()
+	WithAccept("application/json"),
+	client.OperationMedia{
+		Accepts: []string{"application/hal+json", "application/json", "application/problem+json"},
+	},
+)
+response, err := apiClient.CallAPI(req)
 ```
 
 `WithContext` covers the HTTP attempt, SDK retries, and the wait between retries.
 Canceling it stops another attempt. When no per-call context is set, the client
-uses `Configuration.Context`. `ExecuteContext` on the operations above is the
-same as `WithContext(ctx).Execute()`.
+uses the context already on the request, including `Configuration.Context`.
 
 `WithHeader` and `WithHeaderValues` replace a header. Names match
 case-insensitively, so `X-Request-ID` and `x-request-id` are one header.
-Unrelated generated headers stay in place. `WithContentType` and `WithAccept`
-are header overrides. They are accepted only when every media type is one the
-operation declares. Parameters such as `charset` and `q` are allowed, so
-`application/json; charset=utf-8` matches a JSON operation. An incompatible or
-syntactically invalid value returns an error and does not open a connection.
+Unrelated headers stay in place. `WithContentType` and `WithAccept` are header
+overrides. They are accepted only when every media type is one the operation
+declares through `OperationMedia`. Parameters such as `charset` and `q` are
+allowed, so `application/json; charset=utf-8` matches a JSON operation. An
+incompatible or syntactically invalid value returns an error and does not open
+a connection. An operation that declares no content type rejects a Content-Type
+override.
 
 Authorization precedence is:
 
@@ -229,10 +239,11 @@ Authorization precedence is:
 
 Setting both a bearer-token override and a per-call `Authorization` header
 returns `client.ErrAuthConflict` before the request is sent. The error does not
-contain the token. The client sends one `Authorization` header, not a duplicate.
+contain the token. More than one per-call `Authorization` value returns
+`client.ErrMultipleAuthorization`. The client sends one `Authorization` header.
 
-`Paginated` and `All` copy these options onto every page. The context passed to
-`NextPage` or `All` replaces the builder context for that page fetch.
+Carrying these options through generated `Paginated` and `All` page fetches is
+generator work. The current generated operations do not do that.
 
 ### Middleware
 

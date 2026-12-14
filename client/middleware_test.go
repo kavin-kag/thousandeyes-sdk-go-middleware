@@ -165,6 +165,126 @@ func TestRetryInvokesMiddlewareOnFreshRequest(t *testing.T) {
 	}
 }
 
+// tripCounter records RoundTrip calls without replacing the caller's transport.
+type tripCounter struct {
+	base  http.RoundTripper
+	trips atomic.Int32
+}
+
+func (c *tripCounter) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.trips.Add(1)
+	return c.base.RoundTrip(r)
+}
+
+func TestCallOptionsRetryTransportAndMiddlewareStayIsolated(t *testing.T) {
+	const callToken = "combined-call-token"
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var attemptHeaders []int
+	var auths []string
+	var requestIDs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		mu.Lock()
+		attemptHeaders = append(attemptHeaders, len(r.Header.Values("X-Attempt")))
+		auths = append(auths, r.Header.Get("Authorization"))
+		requestIDs = append(requestIDs, r.Header.Get("X-Request-ID"))
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"title":"slow down"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(server.Close)
+
+	base := server.Client()
+	baseTransport := base.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	counter := &tripCounter{base: baseTransport}
+	base.Transport = counter
+	cfg := NewConfiguration().WithAuthToken("configured-token").WithRetry(*fastRetry(1))
+	cfg.HTTPClient = base
+	var middlewareCalls atomic.Int32
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			middlewareCalls.Add(1)
+			if _, ok := r.Context().Deadline(); !ok {
+				t.Error("middleware ran without the per-call deadline")
+			}
+			if !strings.Contains(r.Header.Get("User-Agent"), "ThousandEyes") {
+				t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+			}
+			r.Header.Add("X-Attempt", "once")
+			return nil
+		},
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if resp != nil {
+				if _, peekErr := PeekResponseBody(resp, DefaultPeekLimit); peekErr != nil {
+					return resp, peekErr
+				}
+			}
+			return resp, err
+		},
+	})
+	api := NewAPIClient(cfg)
+	if _, ok := base.Transport.(*tripCounter); !ok {
+		t.Fatal("caller transport was replaced")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := api.PrepareRequest(server.URL+"/roles", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err = ApplyCallOptions(req, CallOptions{}.
+		WithContext(ctx).
+		WithHeader("X-Request-ID", "combined-req").
+		WithHeader("x-request-id", "combined-req").
+		WithBearerToken(callToken),
+		OperationMedia{Accepts: []string{"application/json"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(body) != `{"ok":true}` {
+		t.Fatalf("body = %s", body)
+	}
+	if hits.Load() != 2 || counter.trips.Load() != 2 || middlewareCalls.Load() != 2 {
+		t.Fatalf("hits %d, trips %d, middleware %d; want 2 each", hits.Load(), counter.trips.Load(), middlewareCalls.Load())
+	}
+	if cfg.AuthToken != "configured-token" {
+		t.Fatal("configuration token changed")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attemptHeaders) != 2 || attemptHeaders[0] != 1 || attemptHeaders[1] != 1 {
+		t.Fatalf("X-Attempt counts = %v, want [1 1]", attemptHeaders)
+	}
+	for i := range auths {
+		if auths[i] != "Bearer "+callToken {
+			t.Fatalf("attempt %d Authorization = %q", i, auths[i])
+		}
+		if requestIDs[i] != "combined-req" {
+			t.Fatalf("attempt %d X-Request-ID = %q", i, requestIDs[i])
+		}
+	}
+}
+
 func TestReplacingHTTPClientSkipsSDKRetry(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
