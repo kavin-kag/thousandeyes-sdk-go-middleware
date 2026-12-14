@@ -47,12 +47,23 @@ func (e *middlewareHalt) Unwrap() error {
 // order only for hooks whose Request completed. The original Request error is
 // preserved: errors.Is reports it even if an unwind hook also fails.
 //
-// Response may replace the response, the error, or both. Return the error
-// argument unchanged to keep the SDK retry decision. Any other non-nil error
-// ends the call with no further retry. A hook that reads resp.Body must restore
-// it before returning; PeekResponseBody does that within DefaultPeekLimit.
-// The SDK closes an unsent request body after a request-hook failure. Hooks
-// must not close that body.
+// Response may replace the response when it returns a nil error. The caller
+// receives that response, and the SDK treats the attempt as successful.
+// Return the error argument unchanged to keep the SDK retry decision. Any
+// other non-nil error stops retries. errors.Is reports that error.
+//
+// Through the SDK HTTP client, CallAPI returns a nil response for that new
+// error. net/http discards a response paired with a RoundTrip error, so the
+// SDK closes the body before returning. With retries enabled the error text
+// includes "giving up after 1 attempt(s)" and is wrapped by *url.Error. With
+// retries disabled the error is a *url.Error whose text is the hook error.
+// A replaced non-SDK client does not use that HTTP client: CallAPI returns
+// the response the hook returned and an error that unwraps to the hook error.
+//
+// A hook that reads resp.Body must restore it before returning.
+// PeekResponseBody does that within DefaultPeekLimit. The SDK closes an
+// unsent request body after a request-hook failure. Hooks must not close
+// that body.
 type Middleware interface {
 	Request(req *http.Request) error
 	Response(req *http.Request, resp *http.Response, err error) (*http.Response, error)

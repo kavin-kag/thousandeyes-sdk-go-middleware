@@ -280,10 +280,24 @@ whose request hook completed. The original error is still returned if an unwind
 hook fails. The SDK closes the unsent body; hooks must not close it.
 
 Return the response-hook error argument unchanged to keep the normal retry
-decision. Any other non-nil error ends the call. Hooks that read a response
-body must restore it. `PeekResponseBody` does that up to `DefaultPeekLimit`.
-Application middleware is responsible for not logging its own secrets. SDK
-debug logging redacts `Authorization` and other credential headers.
+decision. Any other non-nil error stops retries, and `errors.Is` still reports
+that error. A nil error can carry a replacement response, which the caller
+receives and which the SDK treats as a successful attempt. Through the SDK HTTP
+client, a new response-hook error comes back with a nil response: `net/http`
+discards a response paired with a transport error, and the SDK closes that body
+first. With retries enabled the error text includes
+`giving up after 1 attempt(s)` and is wrapped by `*url.Error`. With retries
+disabled the error is a `*url.Error` whose text is the hook error. A replaced
+non-SDK client is different: `CallAPI` returns the response the hook returned
+and an error that unwraps to the hook error, with no `giving up` text.
+Transport and redirect failures from that replaced client are the `*url.Error`
+values its `Do` method returns, including the redirect response when
+`CheckRedirect` fails.
+
+Hooks that read a response body must restore it. `PeekResponseBody` does that
+up to `DefaultPeekLimit`. Application middleware is responsible for not logging
+its own secrets. SDK debug logging redacts `Authorization` and other credential
+headers.
 
 The logical order is generated parameters, generated headers, per-call context
 and headers, authentication override, media-type validation, request

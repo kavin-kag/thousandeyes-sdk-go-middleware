@@ -200,6 +200,117 @@ func TestReplacingHTTPClientSkipsSDKRetry(t *testing.T) {
 	}
 }
 
+func TestReplacedClientPreservesURLError(t *testing.T) {
+	dialErr := errors.New("connection reset by peer")
+	var trips atomic.Int32
+	var hookSaw *url.Error
+	var hookCalls atomic.Int32
+	api := NewAPIClient(NewConfiguration())
+	api.Use(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error {
+			hookCalls.Add(1)
+			return nil
+		},
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			errors.As(err, &hookSaw)
+			return resp, err
+		},
+	})
+	api.GetConfig().HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		trips.Add(1)
+		return nil, dialErr
+	})}
+	req, err := http.NewRequest(http.MethodGet, "http://example.invalid/down", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("transport failure returns no response")
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("error = %T %v, want *url.Error", err, err)
+	}
+	if !errors.Is(err, dialErr) || urlErr.Op != "Get" {
+		t.Fatalf("error = %#v, want the client's Do error", urlErr)
+	}
+	if hookSaw == nil || !errors.Is(hookSaw, dialErr) {
+		t.Fatalf("response hook error = %v, want the same *url.Error", hookSaw)
+	}
+	if trips.Load() != 1 || hookCalls.Load() != 1 {
+		t.Fatalf("trips = %d, request hooks = %d, want 1 and 1", trips.Load(), hookCalls.Load())
+	}
+}
+
+func TestReplacedClientPreservesCheckRedirectError(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/start" {
+			t.Errorf("path = %s, want only /start", r.URL.Path)
+		}
+		http.Redirect(w, r, "/landed", http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+	stopRedirect := errors.New("redirect refused")
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return stopRedirect },
+	}
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp == nil {
+		t.Fatal("CheckRedirect failure returns the redirect response")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) || !errors.Is(err, stopRedirect) {
+		t.Fatalf("error = %T %v, want *url.Error wrapping the redirect error", err, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("requests = %d, want 1", hits.Load())
+	}
+}
+
+func TestReplacedClientPreservesClientTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient = &http.Client{Timeout: 50 * time.Millisecond}
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/slow", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp, err := api.CallAPI(req)
+	if time.Since(start) > time.Second {
+		t.Fatalf("call took %s, want the replaced client's timeout", time.Since(start))
+	}
+	if resp != nil {
+		resp.Body.Close()
+		t.Fatal("timeout returns no response")
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) || !urlErr.Timeout() {
+		t.Fatalf("error = %v, want a timeout *url.Error", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestClientsDoNotStackMiddlewareOrRetries(t *testing.T) {
 	var mu sync.Mutex
 	var hits int
@@ -355,9 +466,170 @@ func TestResponseHookErrorDoesNotRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = api.CallAPI(req)
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returns no response when a response hook returns a new error")
+	}
 	if !errors.Is(err, hookErr) {
 		t.Fatalf("error = %v, want hook error", err)
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("error = %T, want *url.Error wrapping the retry result", err)
+	}
+	if !strings.Contains(err.Error(), "giving up after 1 attempt") {
+		t.Fatalf("error = %v, want the retry layer to stop after one attempt", err)
+	}
+	if strings.Contains(logged.String(), "ignoring response") {
+		t.Fatalf("dropped hook response was logged: %s", logged.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestResponseHookErrorWithRetriesDisabled(t *testing.T) {
+	hookErr := errors.New("response hook failed")
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("disabled SDK client returns no response when a response hook returns a new error")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v, want hook error", err)
+	}
+	var urlErr *url.Error
+	var halt *middlewareHalt
+	if !errors.As(err, &urlErr) || !errors.As(err, &halt) {
+		t.Fatalf("error = %T %v, want *url.Error wrapping the hook error", err, err)
+	}
+	if strings.Contains(err.Error(), "giving up") {
+		t.Fatalf("error = %v, want no retry wrapper when retries are disabled", err)
+	}
+	if strings.Contains(logged.String(), "ignoring response") {
+		t.Fatalf("dropped hook response was logged: %s", logged.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestResponseHookErrorOnReplacedClientReturnsResponse(t *testing.T) {
+	hookErr := errors.New("response hook failed")
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "kept")
+	}))
+	t.Cleanup(server.Close)
+	api := NewAPIClient(NewConfiguration())
+	api.Use(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api.GetConfig().HTTPClient = server.Client()
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/hook", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp == nil {
+		t.Fatal("replaced client returns the response the hook returned")
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable || string(body) != "kept" {
+		t.Fatalf("response = %d %q", resp.StatusCode, body)
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v, want hook error", err)
+	}
+	var urlErr *url.Error
+	var halt *middlewareHalt
+	if errors.As(err, &urlErr) || !errors.As(err, &halt) {
+		t.Fatalf("error = %T %v, want the hook error without *url.Error", err, err)
+	}
+	if strings.Contains(err.Error(), "giving up") {
+		t.Fatalf("error = %v, want no retry wrapper", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestResponseHookCanReplaceResponse(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			return &http.Response{
+				StatusCode:    http.StatusCreated,
+				Status:        "201 Created",
+				Header:        make(http.Header),
+				Body:          io.NopCloser(strings.NewReader("replaced")),
+				ContentLength: int64(len("replaced")),
+				Request:       req,
+			}, nil
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/replace", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if resp.StatusCode != http.StatusCreated || string(body) != "replaced" {
+		t.Fatalf("response = %d %q, want the hook's response", resp.StatusCode, body)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("attempts = %d, want 1", got)

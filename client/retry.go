@@ -98,7 +98,7 @@ func newRetryLayer(base *http.Client, retry *RetryConfig) http.RoundTripper {
 			// Same pooled client the retry layer uses by default.
 			base = retryablehttp.NewClient().HTTPClient
 		}
-		return clientRoundTripper{base}
+		return clientRoundTripper{client: base, unwrapURLError: true}
 	}
 	return &retryablehttp.RoundTripper{Client: newRetryableClient(base, retry)}
 }
@@ -126,8 +126,12 @@ func (t *sdkTransport) RoundTrip(request *http.Request) (*http.Response, error) 
 // clientRoundTripper sends each request once through an http.Client. Used as
 // the transport of another http.Client, it keeps that client from closing the
 // supplied client's idle connections and from wrapping its errors twice.
+// unwrapURLError is set only in that case. CallAPI leaves it false when it
+// calls a replaced non-SDK client directly, so that client's *url.Error
+// reaches the caller unchanged.
 type clientRoundTripper struct {
-	client *http.Client
+	client         *http.Client
+	unwrapURLError bool
 }
 
 func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -148,7 +152,7 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 	}
 
 	response, err := c.client.Do(attempt)
-	if err != nil {
+	if c.unwrapURLError && err != nil {
 		// Do returns a response with an error only when CheckRedirect fails,
 		// and that response body is already closed. The calling http.Client
 		// wraps the error again, so return the inner error.
@@ -158,7 +162,16 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 	}
 	response, err, stop := runResponseHooks(chain, attempt, response, err)
 	if stop {
-		return response, &middlewareHalt{err: err}
+		halt := &middlewareHalt{err: err}
+		if c.unwrapURLError {
+			// The calling http.Client drops a response returned with an error
+			// and logs that it did. Close the body here and return none.
+			if response != nil {
+				closeReader(response.Body)
+			}
+			return nil, halt
+		}
+		return response, halt
 	}
 	return response, err
 }
@@ -196,7 +209,7 @@ func newRetryableClient(httpClient *http.Client, retry *RetryConfig) *retryableh
 		// Wrap the supplied client so the retry layer's calls to
 		// CloseIdleConnections never close its connection pool.
 		retryClient.HTTPClient = &http.Client{
-			Transport:     clientRoundTripper{httpClient},
+			Transport:     clientRoundTripper{client: httpClient, unwrapURLError: true},
 			CheckRedirect: useLastResponse,
 		}
 	}

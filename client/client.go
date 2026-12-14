@@ -92,7 +92,8 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 // Caution: modifying the configuration while live can cause data races and potentially unwanted behavior.
 // Retry is read only when the client is created. HTTPClient is the HTTP client every API client created
 // from this configuration uses. Replacing it afterwards with an http.Client that was not created by the
-// SDK makes the client send requests through it as-is, without SDK retries. Replacing it with the
+// SDK sends requests through that client once, without SDK retries. Middleware
+// registered on this API client still runs once. Replacing it with the
 // HTTPClient of another configuration sends requests through that client with this API client's own
 // retry settings.
 func (c *APIClient) GetConfig() *Configuration {
@@ -126,7 +127,8 @@ func (c *APIClient) retryLayerFor(transport *sdkTransport) http.RoundTripper {
 // Middleware runs once per attempt from that retry layer, on a header clone, and
 // does not run again when that attempt follows a redirect. A caller-supplied
 // client that replaces the SDK client is used once, still with middleware, and
-// without the SDK retry layer.
+// without the SDK retry layer. Transport and redirect errors from that client
+// are the *url.Error values its Do method returns.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
