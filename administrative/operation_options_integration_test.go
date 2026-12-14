@@ -58,6 +58,7 @@ func TestGeneratedOperationsHonorPerCallOptionsAndMiddleware(t *testing.T) {
 	cfg := client.NewConfiguration().WithServerUrl(server.URL).WithAuthToken(configuredToken)
 	originalClient := server.Client()
 	cfg.HTTPClient = originalClient
+	callerTransport := originalClient.Transport
 	cfg.WithMiddleware(client.MiddlewareFuncs{
 		RequestFunc: func(r *http.Request) error {
 			mu.Lock()
@@ -79,7 +80,7 @@ func TestGeneratedOperationsHonorPerCallOptionsAndMiddleware(t *testing.T) {
 	})
 	api := client.NewAPIClient(cfg)
 	again := client.NewAPIClient(cfg)
-	if originalClient.Transport != cfg.HTTPClient.Transport {
+	if originalClient.Transport != callerTransport {
 		t.Fatal("caller transport was replaced")
 	}
 	if again.GetConfig().HTTPClient != api.GetConfig().HTTPClient {
@@ -291,4 +292,108 @@ func TestGeneratedConcurrentCallsDoNotLeak(t *testing.T) {
 		}(id)
 	}
 	wg.Wait()
+}
+
+type countingTransport struct {
+	base  http.RoundTripper
+	trips *atomic.Int32
+}
+
+func (c countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.trips.Add(1)
+	return c.base.RoundTrip(req)
+}
+
+func TestGeneratedOperationCombinesOptionsTransportRetryAndMiddleware(t *testing.T) {
+	const callToken = "combined-call-token"
+	var hits atomic.Int32
+	var trips atomic.Int32
+	var mu sync.Mutex
+	var attemptHeaders []int
+	var auths []string
+	var requestIDs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		mu.Lock()
+		attemptHeaders = append(attemptHeaders, len(r.Header.Values("X-Attempt")))
+		auths = append(auths, r.Header.Get("Authorization"))
+		requestIDs = append(requestIDs, r.Header.Get("X-Request-ID"))
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"title":"slow down"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"roles":[{"roleId":"35","name":"Organization Admin","isBuiltin":true}]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	base := server.Client()
+	callerTransport := base.Transport
+	base.Transport = countingTransport{base: callerTransport, trips: &trips}
+	cfg := client.NewConfiguration().
+		WithServerUrl(server.URL).
+		WithAuthToken("configured-token").
+		WithRetry(client.RetryConfig{
+			MaxRetries: 1,
+			WaitMin:    time.Millisecond,
+			WaitMax:    time.Millisecond,
+		})
+	cfg.HTTPClient = base
+	var middlewareCalls atomic.Int32
+	cfg.WithMiddleware(client.MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			middlewareCalls.Add(1)
+			r.Header.Add("X-Attempt", "once")
+			return nil
+		},
+		ResponseFunc: func(r *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if resp != nil {
+				if _, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit); peekErr != nil {
+					return resp, peekErr
+				}
+			}
+			return resp, err
+		},
+	})
+	api := client.NewAPIClient(cfg)
+	if base.Transport == nil {
+		t.Fatal("caller transport was cleared")
+	}
+	if _, replaced := base.Transport.(countingTransport); !replaced {
+		t.Fatal("caller transport was replaced")
+	}
+	rolesAPI := (*RolesAPIService)(&api.Common)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	roles, resp, err := rolesAPI.GetRoles().
+		WithContext(ctx).
+		WithHeader("X-Request-ID", "combined-req").
+		WithBearerToken(callToken).
+		Execute()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := roles.GetRoles()[0].GetName(); got != "Organization Admin" {
+		t.Fatalf("role name = %q", got)
+	}
+	if hits.Load() != 2 || trips.Load() != 2 || middlewareCalls.Load() != 2 {
+		t.Fatalf("server hits %d, transport trips %d, middleware %d; want 2 each", hits.Load(), trips.Load(), middlewareCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attemptHeaders) != 2 || attemptHeaders[0] != 1 || attemptHeaders[1] != 1 {
+		t.Fatalf("X-Attempt counts = %v, want [1 1]", attemptHeaders)
+	}
+	for i, auth := range auths {
+		if auth != "Bearer "+callToken {
+			t.Fatalf("attempt %d Authorization = %q", i, auth)
+		}
+		if requestIDs[i] != "combined-req" {
+			t.Fatalf("attempt %d X-Request-ID = %q", i, requestIDs[i])
+		}
+	}
 }

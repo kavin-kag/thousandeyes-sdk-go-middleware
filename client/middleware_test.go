@@ -228,7 +228,7 @@ func TestClientsDoNotStackMiddlewareOrRetries(t *testing.T) {
 	}})
 	first := NewAPIClient(cfg)
 	second := NewAPIClient(cfg)
-	if cfg.HTTPClient.Transport != baseTransport {
+	if httpClient.Transport != baseTransport {
 		t.Fatal("NewAPIClient changed the caller transport")
 	}
 	for _, api := range []*APIClient{first, second} {

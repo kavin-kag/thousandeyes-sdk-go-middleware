@@ -17,7 +17,7 @@ func SDKVersion() string {
 
 // Configuration stores the configuration of the API client.
 // Do not copy a Configuration value; share the pointer. The mutex guards
-// middleware registration and HTTP client installation.
+// middleware registration only.
 type Configuration struct {
 	UserAgent  string `json:"userAgent,omitempty"`
 	Debug      bool   `json:"debug,omitempty"`
@@ -25,6 +25,7 @@ type Configuration struct {
 	AuthToken  string
 	HTTPClient *http.Client
 	Context    context.Context
+	Retry      *RetryConfig
 
 	mu         sync.Mutex
 	middleware []Middleware

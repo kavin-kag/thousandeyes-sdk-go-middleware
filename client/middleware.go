@@ -8,20 +8,32 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
-	"time"
-
-	"github.com/hashicorp/go-retryablehttp"
 )
 
 const (
-	// Match hashicorp/go-retryablehttp defaults used by the previous wrapper.
-	defaultRetryMax     = 4
-	defaultRetryWaitMin = 1 * time.Second
-	defaultRetryWaitMax = 30 * time.Second
-	responseDrainLimit  = int64(4096)
 	// DefaultPeekLimit is the maximum response body PeekResponseBody will buffer.
 	DefaultPeekLimit = int64(1 << 20)
 )
+
+// middlewareHalt stops the SDK retry layer. The wrapped error is the hook
+// error returned to the caller. Its text is the wrapped error's text.
+type middlewareHalt struct {
+	err error
+}
+
+func (e *middlewareHalt) Error() string {
+	if e == nil || e.err == nil {
+		return "client: middleware stopped the call"
+	}
+	return e.err.Error()
+}
+
+func (e *middlewareHalt) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
 
 // Middleware observes one SDK HTTP attempt.
 //
@@ -110,96 +122,6 @@ func PeekResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 	resp.Body = io.NopCloser(bytes.NewReader(data))
 	resp.ContentLength = int64(len(data))
 	return data, nil
-}
-
-func (c *APIClient) executeLogicalRequest(logical *http.Request) (*http.Response, error) {
-	if logical == nil {
-		return nil, errors.New("client: request is nil")
-	}
-	if err := ensureReplayable(logical); err != nil {
-		return nil, err
-	}
-	// Clones replay through GetBody. Close the original body when the call finishes.
-	defer closeUnsentBody(logical)
-	if err := logical.Context().Err(); err != nil {
-		return nil, err
-	}
-
-	chain := c.middlewareSnapshot()
-	httpClient, allowRetry := c.transportClient()
-	attempts := 1
-	if allowRetry {
-		attempts = c.retryMax + 1
-	}
-	var lastErr error
-
-	for attempt := 0; attempt < attempts; attempt++ {
-		if err := logical.Context().Err(); err != nil {
-			return nil, err
-		}
-
-		req, err := cloneAttempt(logical)
-		if err != nil {
-			return nil, err
-		}
-
-		if hookErr := runRequestHooks(chain, req); hookErr != nil {
-			return nil, hookErr
-		}
-
-		c.logRequest(req)
-		resp, doErr := httpClient.Do(req)
-		c.logResponse(resp)
-
-		resp, doErr, stop := runResponseHooks(chain, req, resp, doErr)
-		if stop || !allowRetry {
-			return resp, doErr
-		}
-
-		shouldRetry, checkErr := retryablehttp.DefaultRetryPolicy(req.Context(), resp, doErr)
-		if !shouldRetry {
-			if checkErr != nil {
-				drainResponse(resp)
-				return nil, checkErr
-			}
-			return resp, doErr
-		}
-
-		lastErr = doErr
-		if checkErr != nil {
-			lastErr = checkErr
-		}
-		if attempt == attempts-1 {
-			drainResponse(resp)
-			break
-		}
-
-		drainResponse(resp)
-		wait := thousandEyesBackoff(c.retryWaitMin, c.retryWaitMax, attempt, resp)
-		timer := time.NewTimer(wait)
-		select {
-		case <-req.Context().Done():
-			timer.Stop()
-			return nil, req.Context().Err()
-		case <-timer.C:
-		}
-	}
-
-	if lastErr == nil {
-		lastErr = errors.New("client: retry policy requested another attempt")
-	}
-	target := ""
-	if logical.URL != nil {
-		target = logical.URL.Redacted()
-	}
-	return nil, fmt.Errorf("%s %s giving up after %d attempt(s): %w", logical.Method, target, attempts, lastErr)
-}
-
-func (c *APIClient) transportClient() (*http.Client, bool) {
-	if c.cfg != nil && c.cfg.HTTPClient != nil && c.cfg.HTTPClient != c.configuredHTTPClient {
-		return c.cfg.HTTPClient, false
-	}
-	return c.attemptClient, true
 }
 
 func runRequestHooks(chain []Middleware, req *http.Request) error {
@@ -315,17 +237,16 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 }
 
 func closeUnsentBody(req *http.Request) {
-	if req == nil || req.Body == nil || req.Body == http.NoBody {
+	if req == nil {
 		return
 	}
-	_ = req.Body.Close()
+	closeReader(req.Body)
 	req.Body = http.NoBody
 }
 
-func drainResponse(resp *http.Response) {
-	if resp == nil || resp.Body == nil {
+func closeReader(body io.ReadCloser) {
+	if body == nil || body == http.NoBody {
 		return
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, responseDrainLimit))
+	_ = body.Close()
 }
