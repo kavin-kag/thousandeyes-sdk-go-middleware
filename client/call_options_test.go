@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestApplyCallOptionsHeadersAndAuth(t *testing.T) {
@@ -105,6 +106,10 @@ func TestMediaTypeValidation(t *testing.T) {
 		{name: "accept params", opts: CallOptions{}.WithAccept("application/json;q=0.2")},
 		{name: "accept xml", opts: CallOptions{}.WithAccept("application/xml"), wantErr: true},
 		{name: "accept syntax", opts: CallOptions{}.WithAccept("application/json,"), wantErr: true},
+		{name: "accept second value", opts: CallOptions{}.WithHeaderValues("Accept", "application/json", "application/xml"), wantErr: true},
+		{name: "content type second value", opts: CallOptions{}.WithHeaderValues("Content-Type", "application/json", "application/xml"), wantErr: true},
+		{name: "quoted accept parameter", opts: CallOptions{}.WithAccept(`application/json; note="a,b"`)},
+		{name: "empty declared content type", opts: CallOptions{}.WithContentType("application/json"), wantErr: true},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -116,7 +121,11 @@ func TestMediaTypeValidation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req, err = ApplyCallOptions(req, test.opts, media)
+			mediaForCall := media
+			if test.name == "empty declared content type" {
+				mediaForCall.ContentTypes = nil
+			}
+			req, err = ApplyCallOptions(req, test.opts, mediaForCall)
 			if test.wantErr {
 				if err == nil {
 					t.Fatal("expected error")
@@ -313,6 +322,94 @@ func TestConcurrentOptions(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestMultipleAuthorizationDoesNotSend(t *testing.T) {
+	const first = "Bearer first-secret"
+	const second = "Bearer second-secret"
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits++
+	}))
+	t.Cleanup(server.Close)
+	body := &closeCounter{body: "unsent"}
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/roles", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyCallOptions(req, CallOptions{}.WithHeaderValues("Authorization", first, second), OperationMedia{})
+	if !errors.Is(err, ErrMultipleAuthorization) {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "first-secret") || strings.Contains(err.Error(), "second-secret") {
+		t.Fatalf("error leaks credentials: %v", err)
+	}
+	if hits != 0 {
+		t.Fatal("request was sent")
+	}
+	if got := body.closed.Load(); got != 1 {
+		t.Fatalf("body close count = %d, want 1", got)
+	}
+}
+
+func TestPerCallAuthorizationReplacesConfiguredToken(t *testing.T) {
+	var got []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Values("Authorization")...)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	api := NewAPIClient(NewConfiguration().WithAuthToken("configured-token"))
+	req, err := api.PrepareRequest(server.URL+"/roles", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err = ApplyCallOptions(req, CallOptions{}.WithHeader("Authorization", "Bearer raw-token"), OperationMedia{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(got) != 1 || got[0] != "Bearer raw-token" {
+		t.Fatalf("Authorization = %#v", got)
+	}
+}
+
+func TestPerCallContextDeadlineStopsRetryWait(t *testing.T) {
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/roles", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req, err = ApplyCallOptions(req, CallOptions{}.WithContext(ctx), OperationMedia{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = api.CallAPI(req)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want deadline", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("call took %s, want the per-call deadline to stop the retry wait", time.Since(start))
+	}
+	if hits != 1 {
+		t.Fatalf("attempts = %d, want 1", hits)
+	}
 }
 
 func cloneMap(in map[string]string) map[string]string {

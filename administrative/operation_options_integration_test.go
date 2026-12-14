@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,6 +62,20 @@ func TestGeneratedOperationsHonorPerCallOptionsAndMiddleware(t *testing.T) {
 	callerTransport := originalClient.Transport
 	cfg.WithMiddleware(client.MiddlewareFuncs{
 		RequestFunc: func(r *http.Request) error {
+			if r.Method == http.MethodGet && r.URL.Path == "/roles" {
+				if got := r.Header.Get("Authorization"); got != "Bearer "+callToken {
+					t.Errorf("middleware saw Authorization %q", got)
+				}
+				if got := r.Header.Get("X-Request-ID"); got != "role-req" {
+					t.Errorf("middleware saw X-Request-ID %q", got)
+				}
+				if _, ok := r.Context().Deadline(); !ok {
+					t.Error("middleware ran before the per-call deadline was applied")
+				}
+				if !strings.Contains(r.Header.Get("User-Agent"), "ThousandEyes") {
+					t.Errorf("middleware saw User-Agent %q", r.Header.Get("User-Agent"))
+				}
+			}
 			mu.Lock()
 			order = append(order, "request")
 			mu.Unlock()
@@ -395,5 +410,212 @@ func TestGeneratedOperationCombinesOptionsTransportRetryAndMiddleware(t *testing
 		if requestIDs[i] != "combined-req" {
 			t.Fatalf("attempt %d X-Request-ID = %q", i, requestIDs[i])
 		}
+	}
+}
+
+func TestGeneratedExecuteContextCancelsBeforeSend(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	cfg := client.NewConfiguration().WithServerUrl(server.URL).WithAuthToken("configured")
+	cfg.HTTPClient = server.Client()
+	api := client.NewAPIClient(cfg)
+	rolesAPI := (*RolesAPIService)(&api.Common)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, resp, err := rolesAPI.GetRoles().ExecuteContext(ctx)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want canceled", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("canceled ExecuteContext reached HTTP")
+	}
+}
+
+func TestGeneratedGetRolesRejectsUndeclaredContentType(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	cfg := client.NewConfiguration().WithServerUrl(server.URL)
+	cfg.HTTPClient = server.Client()
+	api := client.NewAPIClient(cfg)
+	rolesAPI := (*RolesAPIService)(&api.Common)
+	_, _, err := rolesAPI.GetRoles().WithContentType("application/json").Execute()
+	if err == nil {
+		t.Fatal("expected content type error")
+	}
+	if hits.Load() != 0 {
+		t.Fatal("rejected content type reached HTTP")
+	}
+}
+
+func TestGeneratedAllKeepsPerCallOptions(t *testing.T) {
+	const token = "all-token"
+	var mu sync.Mutex
+	seen := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Query().Get("cursor")] = r.Header.Get("Authorization") + "|" + r.Header.Get("X-Request-ID")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("cursor") == "" {
+			_, _ = io.WriteString(w, `{"auditEvents":[{"event":"first"}],"_links":{"next":{"href":"http://`+r.Host+`/audit-user-events?cursor=page-2"}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"auditEvents":[{"event":"second"}]}`)
+	}))
+	t.Cleanup(server.Close)
+	cfg := client.NewConfiguration().WithServerUrl(server.URL).WithAuthToken("configured")
+	cfg.HTTPClient = server.Client()
+	api := client.NewAPIClient(cfg)
+	eventsAPI := (*UserEventsAPIService)(&api.Common)
+	var events []string
+	for event, err := range eventsAPI.GetUserEvents().WithHeader("X-Request-ID", "all").WithBearerToken(token).All(context.Background()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event.GetEvent())
+	}
+	if len(events) != 2 || events[0] != "first" || events[1] != "second" {
+		t.Fatalf("events = %#v", events)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for cursor, got := range seen {
+		if got != "Bearer "+token+"|all" {
+			t.Errorf("cursor %q = %q", cursor, got)
+		}
+	}
+}
+
+func TestGeneratedOperationCancelsDuringRetryWait(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		once.Do(func() { close(started) })
+		w.Header().Set("Retry-After", "30")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"title":"slow down"}`)
+	}))
+	t.Cleanup(server.Close)
+	cfg := client.NewConfiguration().WithServerUrl(server.URL).WithAuthToken("configured")
+	cfg.HTTPClient = server.Client()
+	api := client.NewAPIClient(cfg)
+	rolesAPI := (*RolesAPIService)(&api.Common)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, resp, err := rolesAPI.GetRoles().WithContext(ctx).WithBearerToken("wait-token").Execute()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry wait did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation during retry wait did not return")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
+	}
+}
+
+func TestGeneratedCreateRoleRetriesReplayBodyAndOrder(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	var order []string
+	var attemptHeaders []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		attemptHeaders = append(attemptHeaders, len(r.Header.Values("X-Attempt")))
+		n := len(bodies)
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"title":"slow down"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"roleId":"35","name":"Organization Admin","isBuiltin":true}`)
+	}))
+	t.Cleanup(server.Close)
+	cfg := client.NewConfiguration().WithServerUrl(server.URL).WithAuthToken("configured-token").WithRetry(client.RetryConfig{
+		MaxRetries: 1,
+		WaitMin:    time.Millisecond,
+		WaitMax:    time.Millisecond,
+	})
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(client.MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			if r.Header.Get("Authorization") != "Bearer configured-token" {
+				t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+			}
+			r.Header.Add("X-Attempt", "once")
+			mu.Lock()
+			order = append(order, "request")
+			mu.Unlock()
+			return nil
+		},
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if resp != nil {
+				if _, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit); peekErr != nil {
+					return resp, peekErr
+				}
+			}
+			mu.Lock()
+			order = append(order, "response")
+			mu.Unlock()
+			return resp, err
+		},
+	})
+	api := client.NewAPIClient(cfg)
+	rolesAPI := (*RolesAPIService)(&api.Common)
+	var body RoleRequestBody
+	if err := json.Unmarshal([]byte(`{"permissions":["56","315"],"name":"Organization Admin"}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	created, resp, err := rolesAPI.CreateRole().RoleRequestBody(body).Execute()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if created.GetName() != "Organization Admin" {
+		t.Fatalf("name = %q", created.GetName())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 || bodies[0] == "" || bodies[0] != bodies[1] {
+		t.Fatalf("bodies = %#v", bodies)
+	}
+	if len(order) != 4 || order[0] != "request" || order[1] != "response" || order[2] != "request" || order[3] != "response" {
+		t.Fatalf("order = %v", order)
+	}
+	if len(attemptHeaders) != 2 || attemptHeaders[0] != 1 || attemptHeaders[1] != 1 {
+		t.Fatalf("X-Attempt counts = %v", attemptHeaders)
 	}
 }

@@ -127,7 +127,7 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 		closeUnsentBody(req)
 		return nil, err
 	}
-	if err := validateAcceptOverride(req, opts, media.Accepts); err != nil {
+	if err := validateAcceptOverride(opts, media.Accepts); err != nil {
 		closeUnsentBody(req)
 		return nil, err
 	}
@@ -154,21 +154,23 @@ func validateOverride(req *http.Request, opts CallOptions, name string, declared
 	return nil
 }
 
-func validateAcceptOverride(req *http.Request, opts CallOptions, declared []string) error {
-	if opts.headers == nil || len(opts.headers.Values("Accept")) == 0 {
+func validateAcceptOverride(opts CallOptions, declared []string) error {
+	values := opts.headers.Values("Accept")
+	if len(values) == 0 {
 		return nil
 	}
-	value := req.Header.Get("Accept")
-	parts, err := splitMediaTypeList(value)
-	if err != nil {
-		return fmt.Errorf("client: invalid Accept %q: %w", value, err)
-	}
-	if len(parts) == 0 {
-		return fmt.Errorf("client: invalid Accept %q: empty media type", value)
-	}
-	for _, part := range parts {
-		if err := mediaTypeAllowed(part, declared); err != nil {
-			return fmt.Errorf("client: Accept %q is not compatible with this operation: %w", part, err)
+	for _, value := range values {
+		parts, err := splitMediaTypeList(value)
+		if err != nil {
+			return fmt.Errorf("client: invalid Accept %q: %w", value, err)
+		}
+		if len(parts) == 0 {
+			return fmt.Errorf("client: invalid Accept %q: empty media type", value)
+		}
+		for _, part := range parts {
+			if err := mediaTypeAllowed(part, declared); err != nil {
+				return fmt.Errorf("client: Accept %q is not compatible with this operation: %w", part, err)
+			}
 		}
 	}
 	return nil

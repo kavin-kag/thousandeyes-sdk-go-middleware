@@ -230,6 +230,8 @@ func ensureReplayable(req *http.Request) error {
 }
 
 func cloneAttempt(req *http.Request) (*http.Request, error) {
+	// Clone copies the header map. Hooks must not mutate the request the
+	// retry layer reuses across attempts.
 	clone := req.Clone(req.Context())
 	if req.GetBody != nil {
 		body, err := req.GetBody()
@@ -240,11 +242,10 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 		clone.GetBody = req.GetBody
 		return clone, nil
 	}
-	if req.Body == nil || req.Body == http.NoBody {
-		clone.Body = req.Body
-		return clone, nil
-	}
-	return nil, errors.New("client: request body cannot be replayed")
+	// No GetBody. The body on this request is the one for this attempt.
+	// retryablehttp rewinds a one-shot body before calling the transport.
+	clone.Body = req.Body
+	return clone, nil
 }
 
 func closeUnsentBody(req *http.Request) {

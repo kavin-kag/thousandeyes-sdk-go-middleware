@@ -757,6 +757,237 @@ func TestDebugLogRedactsBearerToken(t *testing.T) {
 	}
 }
 
+func TestNewRetryAPIClientReplaysOneShotBody(t *testing.T) {
+	var bodies []string
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	httpClient := NewRetryAPIClient(server.Client())
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/once", io.NopCloser(strings.NewReader("once-body")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hits.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", hits.Load())
+	}
+	if len(bodies) != 2 || bodies[0] != "once-body" || bodies[1] != "once-body" {
+		t.Fatalf("bodies = %#v", bodies)
+	}
+}
+
+func TestCallAPIClosesCallerBodyWhenGetBodyIsSet(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != "sent" {
+			t.Errorf("body = %q", body)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	logical := &closeCounter{body: "original"}
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient = server.Client()
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/body", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("sent")), nil
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if req.Body != nil {
+		t.Fatal("CallAPI left the caller body set")
+	}
+	if got := logical.closed.Load(); got != 1 {
+		t.Fatalf("caller body close count = %d, want 1", got)
+	}
+}
+
+func TestCustomCheckRetryDoesNotSeeHookFailure(t *testing.T) {
+	hookErr := errors.New("stop from response hook")
+	var checks atomic.Int32
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	retry := fastRetry(3)
+	retry.CheckRetry = func(context.Context, *http.Response, error) (bool, error) {
+		checks.Add(1)
+		return true, nil
+	}
+	cfg := NewConfiguration()
+	cfg.Retry = retry
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.CallAPI(req)
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v", err)
+	}
+	if hits.Load() != 1 || checks.Load() != 0 {
+		t.Fatalf("attempts = %d, custom policy calls = %d, want 1 and 0", hits.Load(), checks.Load())
+	}
+}
+
+func TestCustomCheckRetryStillDecidesTransportErrors(t *testing.T) {
+	var checks atomic.Int32
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	retry := fastRetry(2)
+	retry.CheckRetry = func(_ context.Context, resp *http.Response, err error) (bool, error) {
+		checks.Add(1)
+		if err != nil || resp == nil {
+			return false, err
+		}
+		return resp.StatusCode >= 500, nil
+	}
+	cfg := NewConfiguration()
+	cfg.Retry = retry
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, err
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/retry", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hits.Load() != 2 || checks.Load() != 2 {
+		t.Fatalf("attempts = %d, policy calls = %d, want 2 and 2", hits.Load(), checks.Load())
+	}
+}
+
+func TestUseDuringCallsDoesNotRace(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			api.Use(MiddlewareFuncs{
+				RequestFunc:  func(*http.Request) error { return nil },
+				ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) { return resp, err },
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			req, err := api.PrepareRequest(server.URL+"/race", http.MethodGet, nil, nil, nil, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp, err := api.CallAPI(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp.Body.Close()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestCanceledContextIsObservedAfterTheRequestHook(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			close(started)
+			<-release
+			return r.Context().Err()
+		},
+	})
+	api := NewAPIClient(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = req.WithContext(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request hook did not start")
+	}
+	cancel()
+	close(release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("call did not return after the hook")
+	}
+	if hits.Load() != 0 {
+		t.Fatal("transport ran after the hook returned a canceled context")
+	}
+}
+
 func TestConcurrentCallsAreIsolated(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" || r.Header.Get("X-Request-ID") == "" {
