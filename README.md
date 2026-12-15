@@ -223,13 +223,18 @@ uses the context already on the request, including `Configuration.Context`.
 
 `WithHeader` and `WithHeaderValues` replace a header. Names match
 case-insensitively, so `X-Request-ID` and `x-request-id` are one header.
-Unrelated headers stay in place. `WithContentType` and `WithAccept` are header
-overrides. They are accepted only when every media type is one the operation
-declares through `OperationMedia`. Parameters such as `charset` and `q` are
-allowed, so `application/json; charset=utf-8` matches a JSON operation. An
-incompatible or syntactically invalid value returns an error and does not open
-a connection. An operation that declares no content type rejects a Content-Type
-override.
+`PrepareRequest` and `ApplyCallOptions` store headers with `Header.Set` and
+`Header.Del`, including `Authorization`, so mixed-case names do not become two
+values. Unrelated headers stay in place. `WithContentType` and `WithAccept`
+are header overrides. A value is accepted only when this client can encode or
+decode it and the operation declares it through `OperationMedia`. This client
+encodes and decodes JSON. `application/xml` is rejected even when the operation
+lists it, so a JSON body is not sent with an XML header. Parameters such as
+`charset` and `q` are allowed, and an Accept list is allowed when every entry
+is compatible. With no override, the request keeps the JSON content type
+`PrepareRequest` selected before it encoded the body. An incompatible or
+syntactically invalid value returns an error and does not open a connection.
+An operation that declares no content type rejects a Content-Type override.
 
 Authorization precedence is:
 
@@ -291,16 +296,18 @@ whose request hook completed. The original error is still returned if an unwind
 hook fails. The SDK closes the unsent body; hooks must not close it.
 
 Return the response-hook error argument unchanged to keep the normal retry
-decision. Any other non-nil error can stop retries, and `errors.Is` still reports
+decision. Any other non-nil error stops retries, and `errors.Is` still reports
 that error. A new error does not skip the remaining response hooks: they still
 run in reverse order, and each receives the response and error returned by the
-hook closer to the transport. The hook registered first runs last and can
-replace that result. Retries stop when the error that leaves the chain is a
-non-nil error a hook introduced. A nil error can carry a replacement response, which the caller
-receives and which the SDK treats as a successful attempt. Through the SDK HTTP
-client, a new response-hook error comes back with a nil response: `net/http`
-discards a response paired with a transport error, and the SDK closes that body
-first. With retries enabled the error text includes
+hook closer to the transport. The hook registered first runs last. If any hook
+introduced an error, the SDK keeps that failure even when a later hook returns
+nil, and it makes only one attempt. A nil error from every hook can carry a
+replacement response, which the caller receives and which the SDK treats as a
+successful attempt. When a hook replaces or drops a response, the SDK closes
+the body the caller will not read and leaves the returned body open. Through
+the SDK HTTP client, a new response-hook error comes back with a nil response:
+`net/http` discards a response paired with a transport error, and the SDK
+closes that body first. With retries enabled the error text includes
 `giving up after 1 attempt(s)` and is wrapped by `*url.Error`. With retries
 disabled the error is a `*url.Error` whose text is the hook error. A replaced
 non-SDK client is different: `CallAPI` returns the response the hook returned

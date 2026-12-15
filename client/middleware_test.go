@@ -631,7 +631,7 @@ func TestResponseHookErrorStillRunsRemainingHooks(t *testing.T) {
 	}
 }
 
-func TestLaterResponseHookCanReplaceAnEarlierHookError(t *testing.T) {
+func TestResponseHookFailureStopsRetryWhenLaterHookReturnsNil(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hits.Add(1) == 1 {
@@ -664,12 +664,14 @@ func TestLaterResponseHookCanReplaceAnEarlierHookError(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp, err := api.CallAPI(req)
-	if err != nil {
-		t.Fatal(err)
+	if resp != nil {
+		t.Fatal("SDK client returns no response when a hook introduced an error")
 	}
-	resp.Body.Close()
-	if hits.Load() != 2 {
-		t.Fatalf("attempts = %d, want 2 after the later hook cleared the error", hits.Load())
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v, want the earlier hook error", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
 	}
 }
 
@@ -1338,5 +1340,162 @@ func TestConcurrentCallsAreIsolated(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Error(err)
+	}
+}
+
+func TestHookReplacingResponseClosesDiscardedBody(t *testing.T) {
+	original := &closeCounter{body: "original"}
+	cfg := NewConfiguration()
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       original,
+			Request:    r,
+		}, nil
+	})}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusCreated,
+				Header:        make(http.Header),
+				Body:          io.NopCloser(strings.NewReader("next")),
+				ContentLength: int64(len("next")),
+				Request:       req,
+			}, nil
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/replace", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(body) != "next" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("discarded body close count = %d, want 1", got)
+	}
+}
+
+func TestHookErrorClosesDiscardedBody(t *testing.T) {
+	original := &closeCounter{body: "original"}
+	hookErr := errors.New("from hook")
+	cfg := NewConfiguration()
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       original,
+			Request:    r,
+		}, nil
+	})}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(*http.Request, *http.Response, error) (*http.Response, error) {
+			return nil, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/hook", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("caller received a response the hook dropped")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v", err)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("dropped body close count = %d, want 1", got)
+	}
+}
+
+func TestSDKClosesBodyWhenResponseCannotBeReturnedWithError(t *testing.T) {
+	original := &closeCounter{body: "dropped"}
+	hookErr := errors.New("from hook")
+	cfg := NewConfiguration()
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       original,
+			Request:    r,
+		}, nil
+	})}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/hook", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returned a response with a hook error")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v", err)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("body close count = %d, want 1", got)
+	}
+}
+
+func TestReplacedClientLeavesReturnedBodyOpen(t *testing.T) {
+	original := &closeCounter{body: "kept"}
+	hookErr := errors.New("from hook")
+	cfg := NewConfiguration()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	api.GetConfig().HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       original,
+			Request:    r,
+		}, nil
+	})}
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/hook", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp == nil {
+		t.Fatal("replaced client returned no response")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v", err)
+	}
+	if got := original.closed.Load(); got != 0 {
+		t.Fatalf("returned body close count = %d, want 0", got)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(body) != "kept" {
+		t.Fatalf("body = %q", body)
+	}
+	resp.Body.Close()
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("body close count = %d, want 1", got)
 	}
 }

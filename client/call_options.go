@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
+	"os"
 	"strings"
 )
 
@@ -76,14 +78,17 @@ func (o CallOptions) WithBearerToken(token string) CallOptions {
 }
 
 // WithContentType sets the Content-Type override for this call.
-// It is validated against the operation's declared request media types.
+// The override must be a media type this client can encode and one the
+// operation declares. This client encodes JSON. charset is allowed.
+// application/xml is rejected even when the operation lists it.
 func (o CallOptions) WithContentType(contentType string) CallOptions {
 	return o.WithHeader("Content-Type", contentType)
 }
 
 // WithAccept sets the Accept override for this call.
-// Comma-separated values are validated against the operation's declared
-// response media types. Parameters such as q and charset are allowed.
+// Every value must be a media type this client can decode and one the
+// operation declares. This client decodes JSON. Parameters such as q and
+// charset are allowed. A list is accepted when every entry is compatible.
 func (o CallOptions) WithAccept(accept string) CallOptions {
 	return o.WithHeader("Accept", accept)
 }
@@ -100,6 +105,13 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 	if req == nil {
 		return nil, errors.New("client: request is nil")
 	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	// Collapse mixed-case names before authentication so Authorization cannot
+	// be stored twice and Del removes the header the caller set.
+	canonicalizeHeader(req.Header)
+	canonicalizeHeader(opts.headers)
 
 	perCallAuth := opts.headers.Values("Authorization")
 	if opts.bearer != nil && len(perCallAuth) > 0 {
@@ -111,18 +123,7 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 		return nil, ErrMultipleAuthorization
 	}
 
-	if opts.headers != nil {
-		for name, values := range opts.headers {
-			req.Header.Del(name)
-			for _, value := range values {
-				req.Header.Add(name, value)
-			}
-		}
-	}
-	if opts.bearer != nil {
-		req.Header.Set("Authorization", "Bearer "+*opts.bearer)
-	}
-
+	// Choose the media type before the header is written onto the encoded body.
 	if err := validateOverride(req, opts, "Content-Type", media.ContentTypes); err != nil {
 		closeUnsentBody(req)
 		return nil, err
@@ -130,6 +131,22 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 	if err := validateAcceptOverride(opts, media.Accepts); err != nil {
 		closeUnsentBody(req)
 		return nil, err
+	}
+
+	if opts.headers != nil {
+		for name, values := range opts.headers {
+			deleteHeader(req.Header, name)
+			if len(values) == 0 {
+				continue
+			}
+			req.Header.Set(name, values[0])
+			for _, value := range values[1:] {
+				req.Header.Add(name, value)
+			}
+		}
+	}
+	if opts.bearer != nil {
+		req.Header.Set("Authorization", "Bearer "+*opts.bearer)
 	}
 
 	if opts.ctx != nil {
@@ -147,8 +164,16 @@ func validateOverride(req *http.Request, opts CallOptions, name string, declared
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("client: invalid %s %q: empty media type", name, value)
 		}
-		if err := mediaTypeAllowed(value, declared); err != nil {
+		if err := mediaTypeAllowed(value, declared, strings.EqualFold(name, "Accept")); err != nil {
 			return fmt.Errorf("client: %s %q is not compatible with this operation: %w", name, value, err)
+		}
+	}
+	if strings.EqualFold(name, "Content-Type") && requestHasBody(req) {
+		current := req.Header.Get("Content-Type")
+		for _, value := range values {
+			if current != "" && !sameEncodedMediaType(current, value) {
+				return fmt.Errorf("client: Content-Type %q cannot replace encoded body %q", value, current)
+			}
 		}
 	}
 	return nil
@@ -168,7 +193,7 @@ func validateAcceptOverride(opts CallOptions, declared []string) error {
 			return fmt.Errorf("client: invalid Accept %q: empty media type", value)
 		}
 		for _, part := range parts {
-			if err := mediaTypeAllowed(part, declared); err != nil {
+			if err := mediaTypeAllowed(part, declared, true); err != nil {
 				return fmt.Errorf("client: Accept %q is not compatible with this operation: %w", part, err)
 			}
 		}
@@ -176,10 +201,17 @@ func validateAcceptOverride(opts CallOptions, declared []string) error {
 	return nil
 }
 
-func mediaTypeAllowed(value string, declared []string) error {
+func mediaTypeAllowed(value string, declared []string, decode bool) error {
 	parsed, _, err := mime.ParseMediaType(value)
 	if err != nil {
 		return err
+	}
+	if !sdkMediaType(parsed, decode) {
+		action := "encode"
+		if decode {
+			action = "decode"
+		}
+		return fmt.Errorf("the SDK cannot %s %s", action, parsed)
 	}
 	for _, candidate := range declared {
 		declaredType, _, err := mime.ParseMediaType(candidate)
@@ -191,6 +223,104 @@ func mediaTypeAllowed(value string, declared []string) error {
 		}
 	}
 	return errors.New("media type is not declared for this operation")
+}
+
+// sdkMediaType reports whether setBody or Decode can handle a media type.
+// Parameters such as charset and q are removed by mime.ParseMediaType.
+// The form type is accepted for a request body the caller already encoded.
+func sdkMediaType(parsed string, decode bool) bool {
+	if JsonCheck.MatchString(parsed) {
+		return true
+	}
+	return !decode && strings.EqualFold(parsed, "application/x-www-form-urlencoded")
+}
+
+func sameEncodedMediaType(current, next string) bool {
+	currentType, _, err := mime.ParseMediaType(current)
+	if err != nil {
+		return false
+	}
+	nextType, _, nextErr := mime.ParseMediaType(next)
+	if nextErr != nil {
+		return false
+	}
+	if strings.EqualFold(currentType, nextType) {
+		return true
+	}
+	return JsonCheck.MatchString(currentType) && JsonCheck.MatchString(nextType)
+}
+
+func requestHasBody(req *http.Request) bool {
+	return req != nil && req.Body != nil && req.Body != http.NoBody
+}
+
+// rejectUnencodableBody fails before setBody when a structured body would be
+// written with a media type this client cannot produce. Bytes, strings, and
+// readers are already encoded by the caller.
+func rejectUnencodableBody(body interface{}, contentType string) error {
+	switch body.(type) {
+	case io.Reader, *os.File, []byte, string, *string:
+		return nil
+	}
+	parsed, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return fmt.Errorf("client: Content-Type %q is invalid: %w", contentType, err)
+	}
+	if !JsonCheck.MatchString(parsed) {
+		return fmt.Errorf("client: Content-Type %q cannot be encoded by the SDK", contentType)
+	}
+	return nil
+}
+
+func canonicalizeHeader(header http.Header) {
+	if header == nil {
+		return
+	}
+	type moved struct {
+		key    string
+		values []string
+	}
+	var drop []string
+	var add []moved
+	kept := make(map[string]struct{})
+	for key, values := range header {
+		canonical := http.CanonicalHeaderKey(key)
+		if key == canonical {
+			continue
+		}
+		drop = append(drop, key)
+		if _, exists := header[canonical]; exists {
+			continue
+		}
+		if _, exists := kept[canonical]; exists {
+			continue
+		}
+		kept[canonical] = struct{}{}
+		add = append(add, moved{key: canonical, values: append([]string(nil), values...)})
+	}
+	for _, key := range drop {
+		delete(header, key)
+	}
+	for _, item := range add {
+		if _, exists := header[item.key]; exists {
+			continue
+		}
+		for _, value := range item.values {
+			header.Add(item.key, value)
+		}
+	}
+}
+
+func deleteHeader(header http.Header, name string) {
+	if header == nil {
+		return
+	}
+	canonical := http.CanonicalHeaderKey(name)
+	for key := range header {
+		if http.CanonicalHeaderKey(key) == canonical {
+			delete(header, key)
+		}
+	}
 }
 
 func splitMediaTypeList(value string) ([]string, error) {

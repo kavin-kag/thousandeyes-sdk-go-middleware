@@ -51,8 +51,12 @@ func (e *middlewareHalt) Unwrap() error {
 // in reverse registration order, including when a hook returns a new error.
 // Each hook receives the response and error returned by the hook closer to
 // the transport. Return the error argument unchanged to keep the SDK retry
-// decision. When the error that leaves the chain is a non-nil error a hook
-// introduced, the SDK does not retry. errors.Is reports that error.
+// decision. If any hook introduces an error, the SDK makes only one attempt,
+// even when a later hook returns nil. That introduced error is preserved.
+// errors.Is reports it.
+//
+// A hook that replaces or drops a response closes the body the caller will
+// not read. The body returned to the caller stays open.
 //
 // Through the SDK HTTP client, CallAPI returns a nil response for that new
 // error. net/http discards a response paired with a RoundTrip error, so the
@@ -165,17 +169,46 @@ func unwindRequestHooks(chain []Middleware, req *http.Request, reqErr error) err
 func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response, err error) (*http.Response, error, bool) {
 	// Unlike a request-hook failure, a new response error does not skip the
 	// remaining hooks. Registration order A, B, C still finishes C, B, A.
-	// The error that leaves this chain is the one the retry layer sees.
-	hookError := false
+	// An error introduced by any hook stays sticky. A later nil does not clear
+	// it and does not allow another attempt.
+	var introduced error
 	for i := len(chain) - 1; i >= 0; i-- {
+		previous := resp
 		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
-		if nextErr != nil && nextErr != inErr {
-			hookError = true
+		if nextErr != nil && nextErr != inErr && introduced == nil {
+			introduced = nextErr
+		}
+		if discardedBody(previous, nextResp) {
+			discardResponseBody(previous)
 		}
 		resp, err = nextResp, nextErr
 	}
-	return resp, err, hookError && err != nil
+	if introduced != nil {
+		if err == nil {
+			err = introduced
+		}
+		return resp, err, true
+	}
+	return resp, err, false
+}
+
+func discardedBody(previous, next *http.Response) bool {
+	if previous == nil || previous.Body == nil || previous == next {
+		return false
+	}
+	if next == nil {
+		return true
+	}
+	return previous.Body != next.Body
+}
+
+func discardResponseBody(resp *http.Response) {
+	if resp == nil {
+		return
+	}
+	closeReader(resp.Body)
+	resp.Body = http.NoBody
 }
 
 func (c *APIClient) logRequest(req *http.Request) {

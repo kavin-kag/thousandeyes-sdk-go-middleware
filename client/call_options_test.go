@@ -412,6 +412,114 @@ func TestPerCallContextDeadlineStopsRetryWait(t *testing.T) {
 	}
 }
 
+func TestStructuredXMLIsRejectedBeforeEncoding(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	_, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, struct{ Name string }{Name: "n"}, map[string]string{
+		"Content-Type": "application/xml",
+	}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "cannot be encoded") {
+		t.Fatalf("error = %v", err)
+	}
+
+	req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, struct{ Name string }{Name: "n"}, map[string]string{
+		"Content-Type": "application/json; charset=utf-8",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+}
+
+func TestDeclaredXMLIsRejected(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	listed := OperationMedia{
+		ContentTypes: []string{"application/json", "application/xml"},
+		Accepts:      []string{"application/json", "application/xml", "application/problem+json"},
+	}
+	overrides := []CallOptions{
+		CallOptions{}.WithContentType("application/xml"),
+		CallOptions{}.WithHeader("Content-Type", "application/xml"),
+		CallOptions{}.WithAccept("application/xml"),
+		CallOptions{}.WithAccept("application/json, application/xml"),
+		CallOptions{}.WithHeader("Accept", "application/xml"),
+	}
+	for _, opts := range overrides {
+		req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, `{"name":"n"}`, map[string]string{
+			"Content-Type": "application/json",
+			"Accept":       "application/json",
+		}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = ApplyCallOptions(req, opts, listed); err == nil || !strings.Contains(err.Error(), "cannot ") {
+			t.Fatalf("error = %v", err)
+		}
+		if got := req.Header.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("failed override changed Content-Type to %q", got)
+		}
+	}
+
+	req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, `{"name":"n"}`, map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err = ApplyCallOptions(req, CallOptions{}.WithAccept("application/json, application/problem+json;q=0.2"), listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("Accept"); got != "application/json, application/problem+json;q=0.2" {
+		t.Fatalf("Accept = %q", got)
+	}
+}
+
+func TestMixedCaseAuthorizationIsOneHeader(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration().WithAuthToken("configured-token"))
+	req, err := api.PrepareRequest("https://example.test/roles", http.MethodGet, nil, map[string]string{
+		"authorization": "Bearer from-operation",
+		"x-request-id":  "generated",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleHeader(t, req.Header, "Authorization", "Bearer from-operation")
+	assertSingleHeader(t, req.Header, "X-Request-Id", "generated")
+
+	req.Header = http.Header{
+		"authorization": []string{"Bearer lower"},
+		"Authorization": []string{"Bearer upper"},
+		"x-request-id":  []string{"old"},
+	}
+	req, err = ApplyCallOptions(req, CallOptions{}.
+		WithHeader("AUTHORIZATION", "Bearer once").
+		WithHeader("x-request-id", "new"), OperationMedia{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleHeader(t, req.Header, "Authorization", "Bearer once")
+	assertSingleHeader(t, req.Header, "X-Request-Id", "new")
+}
+
+func assertSingleHeader(t *testing.T, header http.Header, name, want string) {
+	t.Helper()
+	canonical := http.CanonicalHeaderKey(name)
+	var keys []string
+	var values []string
+	for key, current := range header {
+		if http.CanonicalHeaderKey(key) == canonical {
+			keys = append(keys, key)
+			values = append(values, current...)
+		}
+	}
+	if len(keys) != 1 || keys[0] != canonical || len(values) != 1 || values[0] != want {
+		t.Fatalf("%s keys=%v values=%v, want one %s %q", name, keys, values, canonical, want)
+	}
+}
+
 func cloneMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {

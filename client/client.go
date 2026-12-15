@@ -209,12 +209,25 @@ func (c *APIClient) PrepareRequest(
 
 	var body *bytes.Buffer
 
+	// One canonical key per header. Mixed-case Authorization must not survive
+	// as a second map entry that Header.Get and Header.Del cannot see.
+	headerParams = canonicalHeaderParams(headerParams)
+
 	// Detect postBody type and post.
 	if postBody != nil {
-		contentType := headerParams["Content-Type"]
+		contentType := ""
+		if headerParams != nil {
+			contentType = headerParams["Content-Type"]
+		}
 		if contentType == "" {
 			contentType = detectContentType(postBody)
+			if headerParams == nil {
+				headerParams = map[string]string{}
+			}
 			headerParams["Content-Type"] = contentType
+		}
+		if err = rejectUnencodableBody(postBody, contentType); err != nil {
+			return nil, err
 		}
 
 		body, err = setBody(postBody, contentType)
@@ -266,9 +279,9 @@ func (c *APIClient) PrepareRequest(
 
 	// add header parameters, if any
 	if len(headerParams) > 0 {
-		headers := http.Header{}
+		headers := make(http.Header)
 		for h, v := range headerParams {
-			headers[h] = []string{v}
+			headers.Set(h, v)
 		}
 		localVarRequest.Header = headers
 	}
@@ -368,6 +381,17 @@ func setBody(body interface{}, contentType string) (bodyBuf *bytes.Buffer, err e
 		return nil, err
 	}
 	return bodyBuf, nil
+}
+
+func canonicalHeaderParams(headerParams map[string]string) map[string]string {
+	if len(headerParams) == 0 {
+		return headerParams
+	}
+	canonical := make(map[string]string, len(headerParams))
+	for key, value := range headerParams {
+		canonical[http.CanonicalHeaderKey(key)] = value
+	}
+	return canonical
 }
 
 // detectContentType method is used to figure out `Request.Body` content type for request header
