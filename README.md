@@ -209,7 +209,7 @@ page, resp, err = pager.NextPage(ctx)
 
 for item, err := range api.GetEnterpriseAgentsUnitsUsage().Options(opts).All(ctx) {
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
 	fmt.Println(item)
 }

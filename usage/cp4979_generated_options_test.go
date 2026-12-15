@@ -249,7 +249,16 @@ func TestGetEnterpriseAgentsUnitsUsageOptionsConcurrentIsolation(t *testing.T) {
 			t.Errorf("call %q saw the other token", id)
 		}
 		if inFlight.Add(1) == 1 {
-			<-release
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-release:
+				if !timer.Stop() {
+					<-timer.C
+				}
+			case <-timer.C:
+				t.Error("second concurrent request did not arrive")
+				return
+			}
 		} else {
 			close(release)
 		}
