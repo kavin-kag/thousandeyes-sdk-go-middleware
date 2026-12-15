@@ -44,11 +44,9 @@ type APIClient struct {
 	retryLayerMu        sync.Mutex
 	retryLayerTransport *sdkTransport
 	retryLayer          http.RoundTripper
-
-	mu         sync.Mutex
-	middleware []Middleware
-
-	Common Service // Reuse a single struct instead of allocating one for each service on the heap.
+	mu                  sync.Mutex
+	middleware          []Middleware
+	Common              Service // Reuse a single struct instead of allocating one for each service on the heap.
 }
 
 type Service struct {
@@ -85,6 +83,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.httpClient = cfg.HTTPClient
 	c.middleware = cfg.middlewareSnapshot()
 	c.Common.Client = c
+
 	return c
 }
 

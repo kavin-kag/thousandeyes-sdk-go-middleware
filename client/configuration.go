@@ -15,7 +15,7 @@ func SDKVersion() string {
 	return sdkVersion
 }
 
-// Configuration stores the configuration of the API client.
+// Configuration stores the configuration of the API client
 // Do not copy a Configuration value; share the pointer. The mutex guards
 // middleware registration only.
 type Configuration struct {
