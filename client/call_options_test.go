@@ -412,6 +412,115 @@ func TestPerCallContextDeadlineStopsRetryWait(t *testing.T) {
 	}
 }
 
+func TestContentTypeCharsetAndSingleValue(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	media := OperationMedia{
+		ContentTypes: []string{"application/json", "application/xml"},
+		Accepts:      []string{"application/json"},
+	}
+	cases := []struct {
+		name    string
+		method  string
+		body    interface{}
+		opts    CallOptions
+		wantErr string
+		wantCT  string
+	}{
+		{
+			name:   "json",
+			method: http.MethodPost,
+			body:   `{"name":"n"}`,
+			opts:   CallOptions{}.WithContentType("application/json"),
+			wantCT: "application/json",
+		},
+		{
+			name:   "json utf-8",
+			method: http.MethodPost,
+			body:   `{"name":"n"}`,
+			opts:   CallOptions{}.WithContentType("application/json; charset=utf-8"),
+			wantCT: "application/json; charset=utf-8",
+		},
+		{
+			name:    "json utf-16",
+			method:  http.MethodPost,
+			body:    `{"name":"n"}`,
+			opts:    CallOptions{}.WithContentType("application/json; charset=utf-16"),
+			wantErr: "charset",
+		},
+		{
+			name:    "multiple content types",
+			method:  http.MethodPost,
+			body:    `{"name":"n"}`,
+			opts:    CallOptions{}.WithHeaderValues("Content-Type", "application/json", "application/json; charset=utf-8"),
+			wantErr: "exactly one value",
+		},
+		{
+			name:    "xml after json body",
+			method:  http.MethodPost,
+			body:    `{"name":"n"}`,
+			opts:    CallOptions{}.WithContentType("application/xml"),
+			wantErr: "cannot encode",
+		},
+		{
+			name:    "declared xml still rejected for a json body",
+			method:  http.MethodPost,
+			body:    struct{ Name string }{Name: "n"},
+			opts:    CallOptions{}.WithHeader("Content-Type", "application/xml"),
+			wantErr: "cannot encode",
+		},
+		{
+			name:   "no body json utf-8",
+			method: http.MethodGet,
+			opts:   CallOptions{}.WithContentType("application/json; charset=utf-8"),
+			wantCT: "application/json; charset=utf-8",
+		},
+		{
+			name:    "no body utf-16",
+			method:  http.MethodGet,
+			opts:    CallOptions{}.WithContentType("application/json; charset=utf-16"),
+			wantErr: "charset",
+		},
+		{
+			name:    "no body xml",
+			method:  http.MethodGet,
+			opts:    CallOptions{}.WithContentType("application/xml"),
+			wantErr: "cannot encode",
+		},
+	}
+	var hits int
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			headers := map[string]string{}
+			if test.body != nil {
+				headers["Content-Type"] = "application/json"
+			}
+			req, err := api.PrepareRequest("https://example.test/roles", test.method, test.body, headers, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err = ApplyCallOptions(req, test.opts, media)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("error = %v, want substring %q", err, test.wantErr)
+				}
+				if hits != 0 {
+					t.Fatal("validation failure issued HTTP")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := req.Header.Get("Content-Type"); got != test.wantCT {
+				t.Fatalf("Content-Type = %q, want %q", got, test.wantCT)
+			}
+			if len(req.Header.Values("Content-Type")) != 1 {
+				t.Fatalf("Content-Type values = %v", req.Header.Values("Content-Type"))
+			}
+		})
+	}
+}
+
 func TestStructuredXMLIsRejectedBeforeEncoding(t *testing.T) {
 	api := newRequestTestClient(NewConfiguration())
 	_, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, struct{ Name string }{Name: "n"}, map[string]string{

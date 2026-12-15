@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"sync"
 )
 
 const (
@@ -173,14 +174,20 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 	// it and does not allow another attempt.
 	var introduced error
 	for i := len(chain) - 1; i >= 0; i-- {
-		previous := resp
+		previousBody := ensureOnceBody(resp)
 		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
 		if nextErr != nil && nextErr != inErr && introduced == nil {
 			introduced = nextErr
 		}
-		if discardedBody(previous, nextResp) {
-			discardResponseBody(previous)
+		var nextBody io.ReadCloser
+		if nextResp != nil {
+			nextBody = nextResp.Body
+		}
+		// Close a body the caller will not read. A replacement that unwraps
+		// back to this body still needs it, so that body stays open.
+		if abandonedBody(previousBody, nextBody) {
+			closeReader(previousBody)
 		}
 		resp, err = nextResp, nextErr
 	}
@@ -193,22 +200,97 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 	return resp, err, false
 }
 
-func discardedBody(previous, next *http.Response) bool {
-	if previous == nil || previous.Body == nil || previous == next {
-		return false
+func ensureOnceBody(resp *http.Response) io.ReadCloser {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		if resp == nil {
+			return nil
+		}
+		return resp.Body
 	}
-	if next == nil {
-		return true
+	if _, ok := resp.Body.(*onceReadCloser); ok {
+		return resp.Body
 	}
-	return previous.Body != next.Body
+	wrapped := &onceReadCloser{body: resp.Body}
+	resp.Body = wrapped
+	return wrapped
 }
 
-func discardResponseBody(resp *http.Response) {
-	if resp == nil {
-		return
+func abandonedBody(previous, next io.ReadCloser) bool {
+	if previous == nil || previous == http.NoBody || previous == next {
+		return false
 	}
-	closeReader(resp.Body)
-	resp.Body = http.NoBody
+	return !bodyDependsOn(next, previous)
+}
+
+func bodyDependsOn(body, original io.ReadCloser) bool {
+	if body == nil || original == nil {
+		return false
+	}
+	originals := map[io.ReadCloser]struct{}{}
+	for current := original; current != nil; current = unwrapReadCloser(current) {
+		if _, seen := originals[current]; seen {
+			break
+		}
+		originals[current] = struct{}{}
+	}
+	seen := map[io.ReadCloser]struct{}{}
+	for current := body; current != nil; current = unwrapReadCloser(current) {
+		if _, already := seen[current]; already {
+			return false
+		}
+		seen[current] = struct{}{}
+		if _, depends := originals[current]; depends {
+			return true
+		}
+	}
+	return false
+}
+
+func unwrapReadCloser(body io.ReadCloser) io.ReadCloser {
+	unwrapper, ok := body.(interface{ Unwrap() io.ReadCloser })
+	if !ok || unwrapper == nil {
+		return nil
+	}
+	return unwrapper.Unwrap()
+}
+
+// onceReadCloser closes the underlying body on the first Close.
+// PeekResponseBody and a later hook can both close a replaced body.
+type onceReadCloser struct {
+	body io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (c *onceReadCloser) Read(p []byte) (int, error) {
+	if c == nil || c.body == nil {
+		return 0, io.EOF
+	}
+	return c.body.Read(p)
+}
+
+func (c *onceReadCloser) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.once.Do(func() {
+		c.err = closeReaderResult(c.body)
+	})
+	return c.err
+}
+
+func (c *onceReadCloser) Unwrap() io.ReadCloser {
+	if c == nil {
+		return nil
+	}
+	return c.body
+}
+
+func closeReaderResult(body io.ReadCloser) error {
+	if body == nil || body == http.NoBody {
+		return nil
+	}
+	return body.Close()
 }
 
 func (c *APIClient) logRequest(req *http.Request) {

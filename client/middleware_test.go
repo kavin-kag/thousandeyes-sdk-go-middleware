@@ -1499,3 +1499,201 @@ func TestReplacedClientLeavesReturnedBodyOpen(t *testing.T) {
 		t.Fatalf("body close count = %d, want 1", got)
 	}
 }
+
+func TestSameResponseBodyReplacementClosesOldBody(t *testing.T) {
+	original := &closeCounter{body: "old"}
+	replacement := &closeCounter{body: "new"}
+	resp := callWithResponseBody(t, original, func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+		resp.Body = replacement
+		return resp, err
+	})
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("abandoned body close count = %d, want 1", got)
+	}
+	body := readAndClose(t, resp)
+	if body != "new" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := replacement.closed.Load(); got != 1 {
+		t.Fatalf("returned body close count = %d, want 1", got)
+	}
+}
+
+func TestWrappedResponseBodyStaysReadable(t *testing.T) {
+	original := &closeCounter{body: "wrapped"}
+	resp := callWithResponseBody(t, original, func(req *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       &unwrapBody{inner: resp.Body},
+			Request:    req,
+		}, nil
+	})
+	if got := original.closed.Load(); got != 0 {
+		t.Fatalf("wrapped body close count = %d, want 0 before the caller closes it", got)
+	}
+	body := readAndClose(t, resp)
+	if body != "wrapped" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("wrapped body close count = %d, want 1", got)
+	}
+}
+
+func TestPeekResponseBodyDoesNotDoubleClose(t *testing.T) {
+	original := &closeCounter{body: "peek-me"}
+	resp := callWithResponseBody(t, original, func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+		data, peekErr := PeekResponseBody(resp, 32)
+		if peekErr != nil {
+			return resp, peekErr
+		}
+		if string(data) != "peek-me" {
+			t.Errorf("peek = %q", data)
+		}
+		return resp, err
+	})
+	body := readAndClose(t, resp)
+	if body != "peek-me" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("peeked body close count = %d, want 1", got)
+	}
+}
+
+func TestMultipleHooksCloseAbandonedBodyOnce(t *testing.T) {
+	original := &closeCounter{body: "old"}
+	replacement := &closeCounter{body: "new"}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = bodyTransport(original)
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, err
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			resp.Body = replacement
+			return resp, err
+		},
+	})
+	resp := callConfigured(t, cfg)
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("abandoned body close count = %d, want 1", got)
+	}
+	if body := readAndClose(t, resp); body != "new" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestHookErrorAfterBodyReplacementClosesAbandonedBody(t *testing.T) {
+	original := &closeCounter{body: "old"}
+	replacement := &closeCounter{body: "new"}
+	hookErr := errors.New("after replace")
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = bodyTransport(original)
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+			resp.Body = replacement
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/body", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returned a response with a hook error")
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("error = %v", err)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("abandoned body close count = %d, want 1", got)
+	}
+	if got := replacement.closed.Load(); got != 1 {
+		t.Fatalf("unreturned body close count = %d, want 1", got)
+	}
+}
+
+func TestNilResponseAndNilBodyDoNotPanic(t *testing.T) {
+	chain := []Middleware{MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, err
+		},
+	}}
+	resp, err, stop := runResponseHooks(chain, nil, nil, nil)
+	if resp != nil || err != nil || stop {
+		t.Fatalf("nil response = %v, %v, stop %v", resp, err, stop)
+	}
+	empty := &http.Response{Header: make(http.Header)}
+	resp, err, stop = runResponseHooks(chain, nil, empty, nil)
+	if err != nil || stop || resp == nil || resp.Body != nil {
+		t.Fatalf("empty body = %v, %v, stop %v", resp, err, stop)
+	}
+}
+
+type unwrapBody struct {
+	inner io.ReadCloser
+}
+
+func (b *unwrapBody) Read(p []byte) (int, error) {
+	return b.inner.Read(p)
+}
+
+func (b *unwrapBody) Close() error {
+	return b.inner.Close()
+}
+
+func (b *unwrapBody) Unwrap() io.ReadCloser {
+	return b.inner
+}
+
+func bodyTransport(body io.ReadCloser) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       body,
+			Request:    r,
+		}, nil
+	})}
+}
+
+func callWithResponseBody(t *testing.T, body io.ReadCloser, hook func(*http.Request, *http.Response, error) (*http.Response, error)) *http.Response {
+	t.Helper()
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = bodyTransport(body)
+	cfg.WithMiddleware(MiddlewareFuncs{ResponseFunc: hook})
+	return callConfigured(t, cfg)
+}
+
+func callConfigured(t *testing.T, cfg *Configuration) *http.Response {
+	t.Helper()
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/body", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func readAndClose(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}

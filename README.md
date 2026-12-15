@@ -277,8 +277,8 @@ apiClient := client.NewAPIClient(cfg)
 Request hooks run in registration order. Response hooks run in reverse order,
 including transport failures. Hooks run once per SDK attempt, including each
 retry, on a new request clone. A redirect inside one attempt does not run them
-again, and the client does not put `Authorization` back after Go removes it
-for an untrusted host.
+again. Go's own client decides whether `Authorization` is copied on that
+redirect. The SDK does not put the header back after Go removes it.
 
 `NewAPIClient` copies the hook list. It does not wrap the caller's `Transport`.
 It stores an SDK HTTP client around the caller's client and shares that
@@ -472,8 +472,48 @@ Timeouts apply at two levels:
   context deadline does the same for a single call.
 
 With `Disabled: true`, each request is sent once through your client.
-Redirects behave as in earlier versions: if your client's `CheckRedirect`
-returns `http.ErrUseLastResponse`, the SDK still follows the redirect.
+
+#### Redirects and Authorization
+
+Go follows redirects inside the `http.Client` you supply. The default policy
+follows up to 10 redirects. `Authorization` is copied when the next host is
+the same host or a subdomain of the host that started the redirect chain.
+A redirect from `example.com` to `api.example.com` can include
+`Authorization`. A redirect from `api.example.com` back to `example.com` does
+not. A redirect to a different registrable host does not either. The SDK does
+not add a second redirect policy and does not reattach `Authorization` after
+Go leaves it off.
+
+`CheckRedirect` on your client runs before the next hop. Returning
+`http.ErrUseLastResponse` does not send that next request. Go returns the
+redirect response with its body still open and a nil error. Returning any
+other error stops the redirect and returns that error. The SDK does not follow
+the redirect after `CheckRedirect` stops it. The retry layer's own
+`CheckRedirect` returns `http.ErrUseLastResponse` so the retry client does not
+follow a response your client has already finished.
+
+To drop `Authorization` on every host change, including a subdomain, set
+`CheckRedirect` on the client you pass to the SDK:
+
+```go
+import (
+	"net/http"
+	"strings"
+)
+
+httpClient := &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	},
+}
+cfg.HTTPClient = httpClient
+```
+
+That client keeps its transport, timeout, cookie jar, and `CheckRedirect`.
+Middleware still runs once for the SDK attempt, not once for each redirect hop.
 
 If your client or its transport also retries requests, the attempts multiply.
 For example, a transport that tries each request 3 times behind the SDK's 5
@@ -488,7 +528,7 @@ request and each retry. Those lines do not include header values.
 
 SDK middleware, described above, runs once per retry attempt. It does not run
 again when that attempt follows a redirect, and it does not put `Authorization`
-back after Go removes it for an untrusted host. Wrapping your own `Transport`
+back after Go removes it. Wrapping your own `Transport`
 is separate from SDK middleware: that wrapper runs on every redirect hop as
 well as every attempt.
 

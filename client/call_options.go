@@ -160,12 +160,20 @@ func validateOverride(req *http.Request, opts CallOptions, name string, declared
 	if len(values) == 0 {
 		return nil
 	}
+	if strings.EqualFold(name, "Content-Type") && len(values) != 1 {
+		return errors.New("client: Content-Type must contain exactly one value")
+	}
 	for _, value := range values {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("client: invalid %s %q: empty media type", name, value)
 		}
 		if err := mediaTypeAllowed(value, declared, strings.EqualFold(name, "Accept")); err != nil {
 			return fmt.Errorf("client: %s %q is not compatible with this operation: %w", name, value, err)
+		}
+		if strings.EqualFold(name, "Content-Type") {
+			if err := jsonCharsetSupported(value); err != nil {
+				return fmt.Errorf("client: Content-Type %q is not compatible with this operation: %w", value, err)
+			}
 		}
 	}
 	if strings.EqualFold(name, "Content-Type") && requestHasBody(req) {
@@ -269,7 +277,27 @@ func rejectUnencodableBody(body interface{}, contentType string) error {
 	if !JsonCheck.MatchString(parsed) {
 		return fmt.Errorf("client: Content-Type %q cannot be encoded by the SDK", contentType)
 	}
+	if err := jsonCharsetSupported(contentType); err != nil {
+		return fmt.Errorf("client: Content-Type %q cannot be encoded by the SDK: %w", contentType, err)
+	}
 	return nil
+}
+
+// jsonCharsetSupported accepts JSON with no charset or with charset=utf-8.
+// The SDK's JSON encoder writes UTF-8, so another charset would mislabel the body.
+func jsonCharsetSupported(contentType string) error {
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return err
+	}
+	if !JsonCheck.MatchString(mediaType) {
+		return nil
+	}
+	charset, ok := params["charset"]
+	if !ok || strings.EqualFold(charset, "utf-8") {
+		return nil
+	}
+	return fmt.Errorf("charset %q is not supported for JSON", charset)
 }
 
 func canonicalizeHeader(header http.Header) {
