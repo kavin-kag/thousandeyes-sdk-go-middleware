@@ -51,6 +51,15 @@ func (o CallOptions) Context() context.Context {
 	return o.ctx
 }
 
+// Header returns a copy of per-call headers. Generated operations copy
+// Content-Type from this map into PrepareRequest before the body is encoded.
+func (o CallOptions) Header() http.Header {
+	if o.headers == nil {
+		return http.Header{}
+	}
+	return o.headers.Clone()
+}
+
 // WithHeader sets one header, replacing any per-call or generated values for
 // that name. Header names are compared case-insensitively. The value is not
 // appended to an existing value.
