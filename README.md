@@ -229,9 +229,11 @@ values. Unrelated headers stay in place. `WithContentType` and `WithAccept`
 are header overrides. A value is accepted only when this client can encode or
 decode it and the operation declares it through `OperationMedia`. This client
 encodes and decodes JSON. `application/xml` is rejected even when the operation
-lists it, so a JSON body is not sent with an XML header. Parameters such as
-`charset` and `q` are allowed, and an Accept list is allowed when every entry
-is compatible. With no override, the request keeps the JSON content type
+lists it, so a JSON body is not sent with an XML header. `Accept` may carry
+`q` and `charset`. A request `Content-Type` may carry one `charset=utf-8`.
+Any other JSON charset, including `utf-16`, is rejected for a struct, a
+string, or a byte body. An Accept list is allowed when every entry is
+compatible. With no override, the request keeps the JSON content type
 `PrepareRequest` selected before it encoded the body. An incompatible or
 syntactically invalid value returns an error and does not open a connection.
 An operation that declares no content type rejects a Content-Type override.
@@ -497,12 +499,17 @@ To drop `Authorization` on every host change, including a subdomain, set
 
 ```go
 import (
+	"errors"
 	"net/http"
 	"strings"
 )
 
 httpClient := &http.Client{
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		// Replacing CheckRedirect removes Go's default cap, so keep it.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
 		if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
 			req.Header.Del("Authorization")
 		}

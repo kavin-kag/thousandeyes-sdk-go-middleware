@@ -116,6 +116,45 @@ func TestRedirectAuthorizationForwarding(t *testing.T) {
 	})
 }
 
+func TestCheckRedirectKeepsTheTenRedirectCap(t *testing.T) {
+	var hits atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, server.URL+"/again", http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/start", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("the eleventh redirect was followed")
+	}
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("error = %v", err)
+	}
+	if got := hits.Load(); got != 10 {
+		t.Fatalf("requests = %d, want 10", got)
+	}
+}
+
 func redirectServer(t *testing.T, hits map[string]int, auth map[string]string, fromPath, toHost, toPath string) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex

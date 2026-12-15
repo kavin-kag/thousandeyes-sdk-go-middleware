@@ -78,9 +78,10 @@ func (o CallOptions) WithBearerToken(token string) CallOptions {
 }
 
 // WithContentType sets the Content-Type override for this call.
-// The override must be a media type this client can encode and one the
-// operation declares. This client encodes JSON. charset is allowed.
-// application/xml is rejected even when the operation lists it.
+// The override must be one media type this client can encode and one the
+// operation declares. This client encodes JSON. The only charset it accepts
+// on that type is utf-8. application/xml is rejected even when the operation
+// lists it.
 func (o CallOptions) WithContentType(contentType string) CallOptions {
 	return o.WithHeader("Content-Type", contentType)
 }
@@ -262,12 +263,20 @@ func requestHasBody(req *http.Request) bool {
 	return req != nil && req.Body != nil && req.Body != http.NoBody
 }
 
-// rejectUnencodableBody fails before setBody when a structured body would be
-// written with a media type this client cannot produce. Bytes, strings, and
-// readers are already encoded by the caller.
+// rejectUnencodableBody fails before setBody when the body would be written
+// with a media type this client cannot produce. Bytes, strings, and readers
+// are already encoded by the caller. A JSON Content-Type on those bodies
+// still has to be UTF-8, because that is the charset the header claims.
 func rejectUnencodableBody(body interface{}, contentType string) error {
 	switch body.(type) {
 	case io.Reader, *os.File, []byte, string, *string:
+		mediaType, _, err := mime.ParseMediaType(contentType)
+		if err != nil || !JsonCheck.MatchString(mediaType) {
+			return nil
+		}
+		if err := jsonCharsetSupported(contentType); err != nil {
+			return fmt.Errorf("client: Content-Type %q cannot be encoded by the SDK: %w", contentType, err)
+		}
 		return nil
 	}
 	parsed, _, err := mime.ParseMediaType(contentType)

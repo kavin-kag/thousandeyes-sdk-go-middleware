@@ -521,6 +521,43 @@ func TestContentTypeCharsetAndSingleValue(t *testing.T) {
 	}
 }
 
+func TestRawJSONBodyRejectsNonUTF8Charset(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	bodies := []interface{}{
+		`{"name":"n"}`,
+		[]byte(`{"name":"n"}`),
+		strings.NewReader(`{"name":"n"}`),
+	}
+	for _, body := range bodies {
+		_, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, body, map[string]string{
+			"Content-Type": "application/json; charset=utf-16",
+		}, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "charset") {
+			t.Fatalf("body %T error = %v, want charset rejection", body, err)
+		}
+	}
+
+	req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, `{"name":"n"}`, map[string]string{
+		"Content-Type": "application/json; charset=utf-8",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+
+	req, err = api.PrepareRequest("https://example.test/roles", http.MethodPost, "plain", map[string]string{
+		"Content-Type": "text/plain; charset=utf-16",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("Content-Type"); got != "text/plain; charset=utf-16" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+}
+
 func TestStructuredXMLIsRejectedBeforeEncoding(t *testing.T) {
 	api := newRequestTestClient(NewConfiguration())
 	_, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, struct{ Name string }{Name: "n"}, map[string]string{
