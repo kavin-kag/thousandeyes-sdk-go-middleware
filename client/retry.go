@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"time"
@@ -97,7 +98,7 @@ func newRetryLayer(base *http.Client, retry *RetryConfig) http.RoundTripper {
 			// Same pooled client the retry layer uses by default.
 			base = retryablehttp.NewClient().HTTPClient
 		}
-		return clientRoundTripper{base}
+		return clientRoundTripper{client: base, unwrapURLError: true}
 	}
 	return &retryablehttp.RoundTripper{Client: newRetryableClient(base, retry)}
 }
@@ -125,22 +126,54 @@ func (t *sdkTransport) RoundTrip(request *http.Request) (*http.Response, error) 
 // clientRoundTripper sends each request once through an http.Client. Used as
 // the transport of another http.Client, it keeps that client from closing the
 // supplied client's idle connections and from wrapping its errors twice.
+// unwrapURLError is set only in that case. CallAPI leaves it false when it
+// calls a replaced non-SDK client directly, so that client's *url.Error
+// reaches the caller unchanged.
 type clientRoundTripper struct {
-	client *http.Client
+	client         *http.Client
+	unwrapURLError bool
 }
 
 func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	response, err := c.client.Do(request)
+	// Clone headers before hooks. retryablehttp reuses one *http.Request across
+	// attempts, so a hook that adds a header must not mutate that shared map.
+	// Redirects stay inside client.Do and do not call this method again.
+	attempt, err := cloneAttempt(request)
 	if err != nil {
-		// Do returns a response with an error only when CheckRedirect fails,
-		// and that response body is already closed.
-		if urlErr, ok := err.(*url.Error); ok {
-			// The calling http.Client wraps the error again.
-			return nil, urlErr.Err
-		}
-		return nil, err
+		return nil, &middlewareHalt{err: err}
 	}
-	return response, nil
+
+	var chain []Middleware
+	if api, ok := request.Context().Value(apiClientKey{}).(*APIClient); ok && api != nil {
+		chain = api.middlewareSnapshot()
+	}
+	if hookErr := runRequestHooks(chain, attempt); hookErr != nil {
+		return nil, &middlewareHalt{err: hookErr}
+	}
+
+	response, err := c.client.Do(attempt)
+	if c.unwrapURLError && err != nil {
+		// Do returns a response with an error only when CheckRedirect fails,
+		// and that response body is already closed. The calling http.Client
+		// wraps the error again, so return the inner error.
+		if urlErr, ok := err.(*url.Error); ok {
+			response, err = nil, urlErr.Err
+		}
+	}
+	response, err, stop := runResponseHooks(chain, attempt, response, err)
+	if stop {
+		halt := &middlewareHalt{err: err}
+		if c.unwrapURLError {
+			// The calling http.Client drops a response returned with an error
+			// and logs that it did. Close the body here and return none.
+			if response != nil {
+				closeReader(response.Body)
+			}
+			return nil, halt
+		}
+		return response, halt
+	}
+	return response, err
 }
 
 // useLastResponse returns redirect responses to the retry layer unchanged.
@@ -169,14 +202,14 @@ func newRetryableClient(httpClient *http.Client, retry *RetryConfig) *retryableh
 	retryClient.RetryMax = DefaultMaxRetries
 	retryClient.RetryWaitMin = DefaultRetryWaitMin
 	retryClient.RetryWaitMax = DefaultRetryWaitMax
-	retryClient.CheckRetry = retryablehttp.DefaultRetryPolicy
+	retryClient.CheckRetry = stopForMiddleware(retryablehttp.DefaultRetryPolicy)
 	retryClient.Backoff = thousandEyesBackoff
 	retryClient.PrepareRetry = stopIfContextDone
 	if httpClient != nil {
 		// Wrap the supplied client so the retry layer's calls to
 		// CloseIdleConnections never close its connection pool.
 		retryClient.HTTPClient = &http.Client{
-			Transport:     clientRoundTripper{httpClient},
+			Transport:     clientRoundTripper{client: httpClient, unwrapURLError: true},
 			CheckRedirect: useLastResponse,
 		}
 	}
@@ -197,12 +230,24 @@ func newRetryableClient(httpClient *http.Client, retry *RetryConfig) *retryableh
 		retryClient.RetryWaitMin = retryClient.RetryWaitMax
 	}
 	if retry.CheckRetry != nil {
-		retryClient.CheckRetry = stopWhenContextDone(retry.CheckRetry)
+		retryClient.CheckRetry = stopForMiddleware(stopWhenContextDone(retry.CheckRetry))
 	}
 	if retry.Backoff != nil {
 		retryClient.Backoff = retryablehttp.Backoff(retry.Backoff)
 	}
 	return retryClient
+}
+
+// stopForMiddleware keeps a request-hook failure, or a response hook that
+// returns a new error, from being retried as a transport error.
+func stopForMiddleware(policy retryablehttp.CheckRetry) retryablehttp.CheckRetry {
+	return func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		var halt *middlewareHalt
+		if errors.As(err, &halt) {
+			return false, halt.err
+		}
+		return policy(ctx, resp, err)
+	}
 }
 
 // stopWhenContextDone makes sure a custom policy never starts another attempt
