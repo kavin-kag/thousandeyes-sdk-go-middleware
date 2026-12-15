@@ -187,34 +187,32 @@ pagination.
 ### Per-call options
 
 Per-call options apply to one API call. They do not change `client.Configuration`.
-The shared runtime is `client.CallOptions`, `client.ApplyCallOptions`, and
-`client.OperationMedia`. Generated request builders do not expose these options
-yet. The SDK generator will emit the per-operation methods, and that generated
-output still needs its own validation.
+Generated request builders attach them with `Options(client.CallOptions)`.
+`Paginated` and `All` copy those options onto every page fetch.
 
 ```go
-requestID := "req-123"
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 defer cancel()
 
-req, err := apiClient.PrepareRequest(
-	"https://api.thousandeyes.com/v7/roles",
-	http.MethodGet,
-	nil,
-	nil,
-	nil,
-	nil,
-)
-req, err = client.ApplyCallOptions(req, client.CallOptions{}.
-	WithContext(ctx).
-	WithHeader("X-Request-ID", requestID).
+api := (*usage.UsageAPIService)(&apiClient.Common)
+opts := client.CallOptions{}.
+	WithHeader("X-Request-ID", "req-123").
 	WithBearerToken(os.Getenv("TE_TOKEN")).
-	WithAccept("application/json"),
-	client.OperationMedia{
-		Accepts: []string{"application/hal+json", "application/json", "application/problem+json"},
-	},
-)
-response, err := apiClient.CallAPI(req)
+	WithAccept("application/json")
+
+page, resp, err := api.GetEnterpriseAgentsUnitsUsage().
+	Options(opts).
+	ExecuteContext(ctx)
+
+pager := api.GetEnterpriseAgentsUnitsUsage().Options(opts).Paginated()
+page, resp, err = pager.NextPage(ctx)
+
+for item, err := range api.GetEnterpriseAgentsUnitsUsage().Options(opts).All(ctx) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(item)
+}
 ```
 
 `WithContext` covers the HTTP attempt, SDK retries, and the wait between retries.
@@ -248,9 +246,6 @@ Setting both a bearer-token override and a per-call `Authorization` header
 returns `client.ErrAuthConflict` before the request is sent. The error does not
 contain the token. More than one per-call `Authorization` value returns
 `client.ErrMultipleAuthorization`. The client sends one `Authorization` header.
-
-Carrying these options through generated `Paginated` and `All` page fetches is
-generator work. The current generated operations do not do that.
 
 ### Middleware
 

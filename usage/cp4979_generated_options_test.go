@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,5 +219,87 @@ func TestGetEnterpriseAgentsUnitsUsageOptionsCancel(t *testing.T) {
 	}
 	if resp != nil {
 		t.Fatalf("response = %#v, want nil", resp)
+	}
+}
+
+func TestGetEnterpriseAgentsUnitsUsageOptionsConcurrentIsolation(t *testing.T) {
+	const tokenA = "token-a"
+	const tokenB = "token-b"
+	const idA = "req-a"
+	const idB = "req-b"
+
+	var mu sync.Mutex
+	seen := make(map[string]string)
+	var inFlight atomic.Int32
+	release := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-ID")
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seen[id] = auth
+		mu.Unlock()
+		if auth == "Bearer "+configuredToken {
+			t.Errorf("call %q used the configured token", id)
+		}
+		if id == idA && auth == "Bearer "+tokenB {
+			t.Errorf("call %q saw the other token", id)
+		}
+		if id == idB && auth == "Bearer "+tokenA {
+			t.Errorf("call %q saw the other token", id)
+		}
+		if inFlight.Add(1) == 1 {
+			<-release
+		} else {
+			close(release)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, enterpriseAgentsPage("", "1", id))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := client.NewConfiguration().
+		WithServerUrl(server.URL).
+		WithAuthToken(configuredToken)
+	cfg.HTTPClient = server.Client()
+	api := (*UsageAPIService)(&client.NewAPIClient(cfg).Common)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	run := func(id, token string) {
+		defer wg.Done()
+		page, resp, err := api.GetEnterpriseAgentsUnitsUsage().
+			Options(client.CallOptions{}.
+				WithHeader("X-Request-ID", id).
+				WithBearerToken(token)).
+			ExecuteContext(context.Background())
+		if err != nil {
+			t.Errorf("%s ExecuteContext() error = %v", id, err)
+			return
+		}
+		if resp == nil || resp.StatusCode != http.StatusOK {
+			t.Errorf("%s status = %v", id, resp)
+		}
+		if page == nil || page.GetBreakdowns()[0].GetAccountGroupName() != id {
+			t.Errorf("%s page = %#v", id, page)
+		}
+	}
+	go run(idA, tokenA)
+	go run(idB, tokenB)
+	wg.Wait()
+
+	if cfg.AuthToken != configuredToken {
+		t.Errorf("AuthToken = %q, want %q", cfg.AuthToken, configuredToken)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := seen[idA]; got != "Bearer "+tokenA {
+		t.Errorf("call %q Authorization = %q, want Bearer %s", idA, got, tokenA)
+	}
+	if got := seen[idB]; got != "Bearer "+tokenB {
+		t.Errorf("call %q Authorization = %q, want Bearer %s", idB, got, tokenB)
+	}
+	if len(seen) != 2 {
+		t.Errorf("seen = %#v, want two concurrent calls", seen)
 	}
 }
