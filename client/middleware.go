@@ -460,7 +460,10 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 	}
 	// No GetBody. The body on this request is the one for this attempt.
 	// retryablehttp rewinds a one-shot body before calling the transport.
+	// Clone copied Trailer. Chunked trailers are filled while that shared
+	// body is read, so the transport must see the live map, not the empty copy.
 	clone.Body = req.Body
+	clone.Trailer = req.Trailer
 	return clone, nil
 }
 

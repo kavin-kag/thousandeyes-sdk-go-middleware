@@ -833,6 +833,51 @@ func TestResponseHookErrorDoesNotRetry(t *testing.T) {
 	}
 }
 
+func TestUnchangedTransportErrorClosesDroppedResponseBody(t *testing.T) {
+	transportErr := errors.New("connection reset")
+	dropped := &closeCounter{body: "hook-response"}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, transportErr
+	})}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, _ *http.Response, err error) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       dropped,
+			}, err
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/drop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returns no response when RoundTrip also returns an error")
+	}
+	if !errors.Is(err, transportErr) {
+		t.Fatalf("error = %v, want the original transport error", err)
+	}
+	var halt *middlewareHalt
+	if errors.As(err, &halt) {
+		t.Fatal("unchanged transport error must not become middlewareHalt")
+	}
+	if strings.Contains(logged.String(), "ignoring response") {
+		t.Fatalf("dropped hook response was logged: %s", logged.String())
+	}
+	if got := dropped.closed.Load(); got != 1 {
+		t.Fatalf("dropped body close count = %d, want 1", got)
+	}
+}
+
 func TestResponseHookErrorWithRetriesDisabled(t *testing.T) {
 	hookErr := errors.New("response hook failed")
 	var hits atomic.Int32
@@ -1328,6 +1373,40 @@ func TestCallAPISkipsBufferingWhenHTTPClientReplaced(t *testing.T) {
 		t.Fatalf("CallAPI() = %v, want streamed body through replaced client", err)
 	}
 	resp.Body.Close()
+}
+
+func TestOneShotChunkedRequestForwardsTrailers(t *testing.T) {
+	var got http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		got = r.Trailer.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/trailers", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Trailer = http.Header{"X-Checksum": nil}
+	go func() {
+		_, _ = pw.Write([]byte("payload"))
+		req.Trailer.Set("X-Checksum", "deadbeef")
+		_ = pw.Close()
+	}()
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got.Get("X-Checksum") != "deadbeef" {
+		t.Fatalf("trailer X-Checksum = %q, want deadbeef (got %v)", got.Get("X-Checksum"), got)
+	}
 }
 
 func TestCallAPISkipsBufferingWhenRetriesDisabled(t *testing.T) {

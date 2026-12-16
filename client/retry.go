@@ -169,16 +169,17 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 	}
 	response, err, stop := runResponseHooks(chain, attempt, response, err)
 	if stop {
-		halt := &middlewareHalt{err: err}
-		if c.unwrapURLError {
-			// The calling http.Client drops a response returned with an error
-			// and logs that it did. Close the body here and return none.
-			if response != nil {
-				closeReader(response.Body)
-			}
-			return nil, halt
+		err = &middlewareHalt{err: err}
+	}
+	if c.unwrapURLError && err != nil {
+		// The wrapping http.Client drops a response returned with an error
+		// and logs that it did. Close the body here and return none. A hook
+		// that keeps the original transport error leaves stop false, so this
+		// is not only the introduced-error path.
+		if response != nil {
+			closeReader(response.Body)
 		}
-		return response, halt
+		return nil, err
 	}
 	return response, err
 }

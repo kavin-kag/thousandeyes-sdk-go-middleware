@@ -312,9 +312,10 @@ use the wrapper as a map key, so a wrapper that holds a slice, map, or
 function does not panic. If you replace `Body`
 on the same response, close the previous body yourself. The body returned
 to the caller stays open. Through
-the SDK HTTP client, a new response-hook error comes back with a nil response:
-`net/http` discards a response paired with a transport error, and the SDK
-closes that body first. With retries enabled the error text includes
+the SDK HTTP client, a response paired with a non-nil error comes back as a
+nil response: `net/http` discards a response paired with a transport error,
+and the SDK closes that body first. That includes a hook that returns a
+response and the original transport error unchanged. With retries enabled the error text includes
 `giving up after 1 attempt(s)` and is wrapped by `*url.Error`. With retries
 disabled the error is a `*url.Error` whose text is the hook error. A replaced
 non-SDK client is different: `CallAPI` returns the response the hook returned
@@ -487,7 +488,9 @@ SDK did not create: that path also sends once, so the replaced client's
 buffering stops if that context is canceled, and that body is closed once.
 Calling `Configuration.HTTPClient.Do` directly with `GetBody` set closes the
 body that attempt replaced. That comparison uses body identity, so a
-value-type wrapper that holds a slice, map, or function does not panic.
+value-type wrapper that holds a slice, map, or function does not panic. A
+one-shot chunked request keeps the live `Trailer` map, so values filled in
+while the body is read reach the server.
 
 #### Redirects and Authorization
 
