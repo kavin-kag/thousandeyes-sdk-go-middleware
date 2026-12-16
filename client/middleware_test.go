@@ -1544,6 +1544,37 @@ func TestCallAPIBufferHonorsSDKClientTimeout(t *testing.T) {
 	})
 }
 
+func TestCallAPIBufferHonorsSuppliedClientTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	cfg := NewConfiguration()
+	cfg.HTTPClient = &http.Client{
+		Timeout:   50 * time.Millisecond,
+		Transport: http.DefaultTransport,
+	}
+	api := NewAPIClient(cfg)
+	if got := api.GetConfig().HTTPClient.Timeout; got != 0 {
+		t.Fatalf("SDK wrapper Timeout = %v, want 0 so the supplied Timeout stays per-attempt", got)
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/slow", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replay buffer ignored supplied client Timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func TestDirectDoClosesBodyWhenGetBodyFails(t *testing.T) {
 	factoryErr := errors.New("getbody failed")
 	logical := &closeCounter{body: "original"}

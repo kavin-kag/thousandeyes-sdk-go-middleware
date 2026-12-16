@@ -132,6 +132,20 @@ func (c *APIClient) needsReplayableBody(httpClient *http.Client) bool {
 	return isSDKClient(httpClient)
 }
 
+// replayBufferTimeout is the duration used only for the replay-buffer read.
+// The SDK wrapper Timeout wins when it is greater than 0. When that Timeout
+// is 0, a Timeout on the caller-supplied inner client still bounds the
+// buffer. Neither value is copied onto the other client.
+func replayBufferTimeout(httpClient *http.Client) time.Duration {
+	if httpClient != nil && httpClient.Timeout > 0 {
+		return httpClient.Timeout
+	}
+	if base := unwrapSDKClient(httpClient); base != nil && base.Timeout > 0 {
+		return base.Timeout
+	}
+	return 0
+}
+
 // replayBufferContext applies client Timeout to the replay-buffer read when
 // Timeout is greater than 0 and parent has no earlier deadline. Timeout 0
 // leaves parent unchanged.
@@ -163,14 +177,16 @@ func replayBufferContext(parent context.Context, timeout time.Duration) (context
 // client's Timeout can fail the call without waiting on an unread pipe.
 // When retries are enabled, a Timeout greater than 0 on the active SDK
 // client also bounds that buffer read if the request context has no
-// earlier deadline.
+// earlier deadline. If that Timeout is 0, a Timeout on the caller-supplied
+// inner client still bounds the buffer read. That Timeout is not copied
+// onto the SDK wrapper.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
 	}
 	httpClient := c.currentHTTPClient()
 	if c.needsReplayableBody(httpClient) {
-		ctx, cancel := replayBufferContext(request.Context(), httpClient.Timeout)
+		ctx, cancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
 		err := ensureReplayable(request, ctx)
 		if cancel != nil {
 			cancel()
