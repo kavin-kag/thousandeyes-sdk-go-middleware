@@ -709,6 +709,80 @@ func TestResponseHookFailureStopsRetryWhenLaterHookReturnsNil(t *testing.T) {
 	}
 }
 
+func TestFirstResponseHookErrorIsPreservedWhenLaterHookReturnsAnother(t *testing.T) {
+	errA := errors.New("from nearer hook")
+	errB := errors.New("from outer hook")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.Retry = fastRetry(1)
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, errB
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, errA
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/sticky", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("SDK client returns no response when a hook introduced an error")
+	}
+	if !errors.Is(err, errA) {
+		t.Fatalf("error = %v, want the first introduced error", err)
+	}
+	if !errors.Is(err, errB) {
+		t.Fatalf("error = %v, want the later hook error joined", err)
+	}
+}
+
+func TestRequestHookReplacementClosesPreviousBody(t *testing.T) {
+	var attemptBody *closeCounter
+	replacement := &closeCounter{body: "replacement"}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.ReadAll(r.Body)
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Header: make(http.Header)}, nil
+	})}
+	api := NewAPIClient(cfg)
+	api.Use(MiddlewareFuncs{
+		RequestFunc: func(r *http.Request) error {
+			r.Body = replacement
+			return nil
+		},
+	})
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/replace-body", strings.NewReader("unused"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		attemptBody = &closeCounter{body: "attempt"}
+		return attemptBody, nil
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if attemptBody == nil {
+		t.Fatal("GetBody was not used")
+	}
+	if got := attemptBody.closed.Load(); got != 1 {
+		t.Fatalf("replaced attempt body close count = %d, want 1", got)
+	}
+}
+
 func TestResponseHooksRunInReverseOnAPIAndTransportErrors(t *testing.T) {
 	t.Run("api error", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

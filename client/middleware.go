@@ -58,7 +58,9 @@ func (e *middlewareHalt) Unwrap() error {
 // decision. Unchanged is identity of that error value, so a concrete type
 // that holds a slice, map, or function does not panic. If any hook
 // introduces an error, the SDK makes only one attempt, even when a later
-// hook returns nil. That introduced error is preserved. errors.Is reports it.
+// hook returns nil. That introduced error is preserved. If a later hook
+// returns a different error, both are joined and errors.Is reports the
+// first introduced error.
 //
 // A hook that drops a response (returns a nil *http.Response) leaves a body
 // the caller will not read; the SDK closes it. A hook that returns a new
@@ -80,8 +82,10 @@ func (e *middlewareHalt) Unwrap() error {
 //
 // A hook that reads resp.Body must restore it before returning.
 // PeekResponseBody does that within DefaultPeekLimit. The SDK closes an
-// unsent request body after a request-hook failure. Hooks must not close
-// that body.
+// unsent request body after a request-hook failure. A request hook that
+// replaces Body with a reader that does not unwrap to the previous body
+// leaves that previous body for the SDK to close. Hooks must not close
+// the body the SDK still owns.
 type Middleware interface {
 	Request(req *http.Request) error
 	Response(req *http.Request, resp *http.Response, err error) (*http.Response, error)
@@ -155,13 +159,33 @@ func PeekResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 
 func runRequestHooks(chain []Middleware, req *http.Request) error {
 	for i, hook := range chain {
+		previous := req.Body
 		if err := hook.Request(req); err != nil {
+			closeReplacedRequestBody(previous, req.Body)
 			unwound := unwindRequestHooks(chain[:i], req, err)
 			closeUnsentBody(req)
 			return unwound
 		}
+		closeReplacedRequestBody(previous, req.Body)
 	}
 	return nil
+}
+
+func closeReplacedRequestBody(previous, next io.ReadCloser) {
+	if skipBody(previous) {
+		return
+	}
+	if sameReadCloser(previous, next) {
+		return
+	}
+	if skipBody(next) {
+		closeReader(previous)
+		return
+	}
+	if bodyDependsOn(next, previous) {
+		return
+	}
+	closeReader(previous)
 }
 
 func unwindRequestHooks(chain []Middleware, req *http.Request, reqErr error) error {
@@ -212,6 +236,8 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 	if introduced != nil {
 		if err == nil {
 			err = introduced
+		} else if !sameError(err, introduced) && !errors.Is(err, introduced) {
+			err = errors.Join(introduced, err)
 		}
 		return resp, err, true
 	}
