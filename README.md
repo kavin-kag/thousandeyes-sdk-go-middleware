@@ -484,9 +484,10 @@ context can fail immediately even when the body is an unread pipe. The same
 skip applies when you replace `Configuration.HTTPClient` with a client the
 SDK did not create: that path also sends once, so the replaced client's
 `Timeout` can end the call. When retries are enabled on the SDK client,
-buffering stops if that context is canceled. Calling
-`Configuration.HTTPClient.Do` directly with `GetBody` set closes the body
-that attempt replaced.
+buffering stops if that context is canceled, and that body is closed once.
+Calling `Configuration.HTTPClient.Do` directly with `GetBody` set closes the
+body that attempt replaced. That comparison uses body identity, so a
+value-type wrapper that holds a slice, map, or function does not panic.
 
 #### Redirects and Authorization
 

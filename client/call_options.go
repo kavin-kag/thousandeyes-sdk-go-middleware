@@ -269,7 +269,7 @@ func sameEncodedMediaType(current, next string) bool {
 }
 
 func requestHasBody(req *http.Request) bool {
-	return req != nil && req.Body != nil && req.Body != http.NoBody
+	return req != nil && !skipBody(req.Body)
 }
 
 // rejectUnencodableBody fails before setBody when the body would be written

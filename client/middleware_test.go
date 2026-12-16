@@ -527,6 +527,19 @@ func (c *closeCounter) Close() error {
 	return nil
 }
 
+type countingCloser struct {
+	io.ReadCloser
+	closed atomic.Int32
+}
+
+func (c *countingCloser) Close() error {
+	c.closed.Add(1)
+	if c.ReadCloser == nil {
+		return nil
+	}
+	return c.ReadCloser.Close()
+}
+
 func TestRequestHookErrorSkipsTransportAndPreservesError(t *testing.T) {
 	requestErr := errors.New("stop before send")
 	unwindErr := errors.New("unwind failed")
@@ -1370,6 +1383,72 @@ func TestCallAPIStopsBufferWhenContextCanceled(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestCanceledBufferClosesBodyOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	body := &countingCloser{ReadCloser: pr}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPIClient(NewConfiguration())
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("buffering ignored context cancel")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got := body.closed.Load(); got != 1 {
+		t.Fatalf("buffer body close count = %d, want 1", got)
+	}
+}
+
+func TestDirectDoUnhashableBodyDoesNotPanic(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ := io.ReadAll(r.Body)
+		if string(got) != "sent" {
+			t.Errorf("body = %q", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	original := &closeCounter{body: "original"}
+	logical := unhashableWrap{extra: []byte("meta"), inner: original}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/body", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		return unhashableWrap{extra: []byte("sent"), inner: io.NopCloser(strings.NewReader("sent"))}, nil
+	}
+	resp, err := api.GetConfig().HTTPClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("replaced unhashable body close count = %d, want 1", got)
 	}
 }
 

@@ -159,7 +159,7 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	}
 
 	logicalBody := request.Body
-	if request.GetBody != nil && logicalBody != nil && logicalBody != http.NoBody {
+	if request.GetBody != nil && !skipBody(logicalBody) {
 		// Each attempt reads a new body through GetBody. Keep the caller's
 		// body unread so it can be closed exactly once when the call returns.
 		request.Body = nil

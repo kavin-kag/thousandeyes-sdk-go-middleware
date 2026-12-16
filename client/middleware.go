@@ -219,7 +219,7 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 }
 
 func ensureOnceBody(resp *http.Response) io.ReadCloser {
-	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+	if resp == nil || skipBody(resp.Body) {
 		if resp == nil {
 			return nil
 		}
@@ -234,13 +234,13 @@ func ensureOnceBody(resp *http.Response) io.ReadCloser {
 }
 
 func abandonedBody(previousResp *http.Response, previous io.ReadCloser, nextResp *http.Response, next io.ReadCloser) bool {
-	if previous == nil || previous == http.NoBody {
+	if skipBody(previous) {
 		return false
 	}
-	if ifaceWords(unsafe.Pointer(&previous)) == ifaceWords(unsafe.Pointer(&next)) {
+	if sameReadCloser(previous, next) {
 		return false
 	}
-	if next == nil || next == http.NoBody {
+	if skipBody(next) {
 		return true
 	}
 	if bodyDependsOn(next, previous) {
@@ -295,6 +295,14 @@ func sameError(a, b error) bool {
 	return ifaceWords(unsafe.Pointer(&a)) == ifaceWords(unsafe.Pointer(&b))
 }
 
+func sameReadCloser(a, b io.ReadCloser) bool {
+	return ifaceWords(unsafe.Pointer(&a)) == ifaceWords(unsafe.Pointer(&b))
+}
+
+func skipBody(r io.ReadCloser) bool {
+	return r == nil || sameReadCloser(r, http.NoBody)
+}
+
 func unwrapReadCloser(body io.ReadCloser) io.ReadCloser {
 	unwrapper, ok := body.(interface{ Unwrap() io.ReadCloser })
 	if !ok || unwrapper == nil {
@@ -336,7 +344,7 @@ func (c *onceReadCloser) Unwrap() io.ReadCloser {
 }
 
 func closeReaderResult(body io.ReadCloser) error {
-	if body == nil || body == http.NoBody {
+	if skipBody(body) {
 		return nil
 	}
 	return body.Close()
@@ -378,19 +386,15 @@ func (c *APIClient) logResponse(resp *http.Response) error {
 }
 
 func ensureReplayable(req *http.Request) error {
-	if req.Body == nil || req.Body == http.NoBody {
+	if skipBody(req.Body) {
 		return nil
 	}
 	if req.GetBody != nil {
 		return nil
 	}
 	data, err := readAllWithContext(req.Context(), req.Body)
-	closeErr := req.Body.Close()
 	if err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
@@ -405,6 +409,7 @@ func readAllWithContext(ctx context.Context, body io.ReadCloser) ([]byte, error)
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		_ = closeReaderResult(body)
 		return nil, err
 	}
 	type result struct {
@@ -418,11 +423,18 @@ func readAllWithContext(ctx context.Context, body io.ReadCloser) ([]byte, error)
 	}()
 	select {
 	case <-ctx.Done():
-		_ = body.Close()
+		closeErr := closeReaderResult(body)
 		<-done
+		if closeErr != nil {
+			return nil, errors.Join(ctx.Err(), closeErr)
+		}
 		return nil, ctx.Err()
 	case res := <-done:
-		return res.data, res.err
+		closeErr := closeReaderResult(body)
+		if res.err != nil {
+			return res.data, res.err
+		}
+		return res.data, closeErr
 	}
 }
 
@@ -436,8 +448,9 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 			return nil, err
 		}
 		// CallAPI closes the logical body. Direct HTTPClient.Do does not,
-		// so close the body this attempt replaced.
-		if req.Body != nil && req.Body != http.NoBody && req.Body != body {
+		// so close the body this attempt replaced. Identity, not ==, so a
+		// value-type wrapper that holds a slice, map, or function does not panic.
+		if !skipBody(req.Body) && !sameReadCloser(req.Body, body) {
 			closeReader(req.Body)
 			req.Body = http.NoBody
 		}
@@ -460,8 +473,5 @@ func closeUnsentBody(req *http.Request) {
 }
 
 func closeReader(body io.ReadCloser) {
-	if body == nil || body == http.NoBody {
-		return
-	}
-	_ = body.Close()
+	_ = closeReaderResult(body)
 }
