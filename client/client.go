@@ -130,13 +130,17 @@ func (c *APIClient) retryLayerFor(transport *sdkTransport) http.RoundTripper {
 // middleware, and without the SDK retry layer. Transport and redirect errors
 // from that client are the *url.Error values its Do method returns. When Debug
 // is on, a failed response-body read for the dump is returned instead of a
-// successful call with partial bytes.
+// successful call with partial bytes. When retries are disabled, CallAPI does
+// not buffer a one-shot request body before the attempt, so a canceled
+// context can fail the call without waiting on an unread pipe.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
 	}
-	if err := ensureReplayable(request); err != nil {
-		return nil, err
+	if c.retry == nil || !c.retry.Disabled {
+		if err := ensureReplayable(request); err != nil {
+			return nil, err
+		}
 	}
 	if c.cfg != nil && c.cfg.Debug {
 		c.logRequest(request)

@@ -1153,6 +1153,109 @@ func TestNewRetryAPIClientReplaysOneShotBody(t *testing.T) {
 	}
 }
 
+func TestUnhashableWrapperDoesNotPanic(t *testing.T) {
+	original := &closeCounter{body: "unhashable"}
+	resp := callWithResponseBody(t, original, func(req *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       unhashableWrap{extra: []byte("meta"), inner: resp.Body},
+			Request:    req,
+		}, nil
+	})
+	body := readAndClose(t, resp)
+	if body != "unhashable" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestCallAPISkipsBufferingWhenRetriesDisabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	api := NewAPIClient(cfg)
+	start := time.Now()
+	_, err = api.CallAPI(req)
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("canceled pipe read blocked")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestCallAPIStopsBufferWhenContextCanceled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPIClient(NewConfiguration())
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("buffering ignored context cancel")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestDirectDoClosesReplacedBodyWhenRetriesDisabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != "sent" {
+			t.Errorf("body = %q", body)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	logical := &closeCounter{body: "original"}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = server.Client()
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/body", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("sent")), nil
+	}
+	resp, err := api.GetConfig().HTTPClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := logical.closed.Load(); got != 1 {
+		t.Fatalf("replaced body close count = %d, want 1", got)
+	}
+}
+
 func TestCallAPIClosesCallerBodyWhenGetBodyIsSet(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -1721,6 +1824,23 @@ func TestNilResponseAndNilBodyDoNotPanic(t *testing.T) {
 
 type plainWrapper struct {
 	io.ReadCloser
+}
+
+type unhashableWrap struct {
+	extra []byte
+	inner io.ReadCloser
+}
+
+func (w unhashableWrap) Read(p []byte) (int, error) {
+	return w.inner.Read(p)
+}
+
+func (w unhashableWrap) Close() error {
+	return w.inner.Close()
+}
+
+func (w unhashableWrap) Unwrap() io.ReadCloser {
+	return w.inner
 }
 
 type unwrapBody struct {

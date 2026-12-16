@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -248,24 +250,36 @@ func bodyDependsOn(body, original io.ReadCloser) bool {
 	if body == nil || original == nil {
 		return false
 	}
-	originals := map[io.ReadCloser]struct{}{}
+	originals := map[[2]uintptr]struct{}{}
 	for current := original; current != nil; current = unwrapReadCloser(current) {
-		if _, seen := originals[current]; seen {
+		id := readCloserID(current)
+		if _, seen := originals[id]; seen {
 			break
 		}
-		originals[current] = struct{}{}
+		originals[id] = struct{}{}
 	}
-	seen := map[io.ReadCloser]struct{}{}
+	seen := map[[2]uintptr]struct{}{}
 	for current := body; current != nil; current = unwrapReadCloser(current) {
-		if _, already := seen[current]; already {
+		id := readCloserID(current)
+		if _, already := seen[id]; already {
 			return false
 		}
-		seen[current] = struct{}{}
-		if _, depends := originals[current]; depends {
+		seen[id] = struct{}{}
+		if _, depends := originals[id]; depends {
 			return true
 		}
 	}
 	return false
+}
+
+// readCloserID identifies a body without using it as a map key. Wrappers that
+// hold a slice, map, or function are not comparable and would panic as keys.
+func readCloserID(r io.ReadCloser) [2]uintptr {
+	type eface struct {
+		typ, ptr unsafe.Pointer
+	}
+	e := *(*eface)(unsafe.Pointer(&r))
+	return [2]uintptr{uintptr(e.typ), uintptr(e.ptr)}
 }
 
 func unwrapReadCloser(body io.ReadCloser) io.ReadCloser {
@@ -357,7 +371,7 @@ func ensureReplayable(req *http.Request) error {
 	if req.GetBody != nil {
 		return nil
 	}
-	data, err := io.ReadAll(req.Body)
+	data, err := readAllWithContext(req.Context(), req.Body)
 	closeErr := req.Body.Close()
 	if err != nil {
 		return err
@@ -373,6 +387,32 @@ func ensureReplayable(req *http.Request) error {
 	return nil
 }
 
+func readAllWithContext(ctx context.Context, body io.ReadCloser) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(body)
+		done <- result{data, err}
+	}()
+	select {
+	case <-ctx.Done():
+		_ = body.Close()
+		<-done
+		return nil, ctx.Err()
+	case res := <-done:
+		return res.data, res.err
+	}
+}
+
 func cloneAttempt(req *http.Request) (*http.Request, error) {
 	// Clone copies the header map. Hooks must not mutate the request the
 	// retry layer reuses across attempts.
@@ -381,6 +421,12 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 		body, err := req.GetBody()
 		if err != nil {
 			return nil, err
+		}
+		// CallAPI closes the logical body. Direct HTTPClient.Do does not,
+		// so close the body this attempt replaced.
+		if req.Body != nil && req.Body != http.NoBody && req.Body != body {
+			closeReader(req.Body)
+			req.Body = http.NoBody
 		}
 		clone.Body = body
 		clone.GetBody = req.GetBody

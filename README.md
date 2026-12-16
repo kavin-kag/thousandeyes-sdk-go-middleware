@@ -305,7 +305,9 @@ will not read. Returning a new `*http.Response` whose body does not unwrap
 to the previous body also discards that previous body, and the SDK closes
 it. Wrapping `resp.Body` on the same response in an `io.ReadCloser` does
 not close the network body, so later reads still succeed.
-`Unwrap() io.ReadCloser` is not required for that. If you replace `Body`
+`Unwrap() io.ReadCloser` is not required for that. Cycle detection does not
+use the wrapper as a map key, so a wrapper that holds a slice, map, or
+function does not panic. If you replace `Body`
 on the same response, close the previous body yourself. The body returned
 to the caller stays open. Through
 the SDK HTTP client, a new response-hook error comes back with a nil response:
@@ -475,6 +477,11 @@ Timeouts apply at two levels:
   context deadline does the same for a single call.
 
 With `Disabled: true`, each request is sent once through your client.
+`CallAPI` does not buffer a one-shot request body first, so a canceled
+context can fail immediately even when the body is an unread pipe. When
+retries are enabled, buffering stops if that context is canceled. Calling
+`Configuration.HTTPClient.Do` directly with `GetBody` set closes the body
+that attempt replaced.
 
 #### Redirects and Authorization
 
