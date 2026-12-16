@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 const sensitiveFieldPattern = `(?:password|secret(?:[_-]?key)?|api[_-]?key|` +
@@ -131,6 +132,22 @@ func (c *APIClient) needsReplayableBody(httpClient *http.Client) bool {
 	return isSDKClient(httpClient)
 }
 
+// replayBufferContext applies client Timeout to the replay-buffer read when
+// Timeout is greater than 0 and parent has no earlier deadline. Timeout 0
+// leaves parent unchanged.
+func replayBufferContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return parent, nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if deadline, ok := parent.Deadline(); ok && !deadline.After(time.Now().Add(timeout)) {
+		return parent, nil
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 // CallAPI executes one logical API call.
 // SDK retries, when enabled, run inside the HTTP client created by NewAPIClient.
 // Middleware runs once per attempt from that retry layer, on a header clone, and
@@ -144,13 +161,21 @@ func (c *APIClient) needsReplayableBody(httpClient *http.Client) bool {
 // active HTTP client is not an SDK client, CallAPI does not buffer a
 // one-shot request body before the attempt, so a canceled context or that
 // client's Timeout can fail the call without waiting on an unread pipe.
+// When retries are enabled, a Timeout greater than 0 on the active SDK
+// client also bounds that buffer read if the request context has no
+// earlier deadline.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
 	}
 	httpClient := c.currentHTTPClient()
 	if c.needsReplayableBody(httpClient) {
-		if err := ensureReplayable(request); err != nil {
+		ctx, cancel := replayBufferContext(request.Context(), httpClient.Timeout)
+		err := ensureReplayable(request, ctx)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

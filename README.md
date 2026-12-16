@@ -476,7 +476,9 @@ Timeouts apply at two levels:
   can be retried.
 - A `Timeout` set on the HTTP client the SDK puts in
   `Configuration.HTTPClient` covers the whole call, including retries and the
-  waits between them, for every API client that uses the configuration. A
+  waits between them, for every API client that uses the configuration. When
+  retries are enabled, that same `Timeout` also bounds replay buffering of a
+  one-shot body unless the request context already has an earlier deadline. A
   context deadline does the same for a single call.
 
 With `Disabled: true`, each request is sent once through your client.
@@ -485,7 +487,8 @@ context can fail immediately even when the body is an unread pipe. The same
 skip applies when you replace `Configuration.HTTPClient` with a client the
 SDK did not create: that path also sends once, so the replaced client's
 `Timeout` can end the call. When retries are enabled on the SDK client,
-buffering stops if that context is canceled, and that body is closed once.
+buffering stops if that context is canceled or the SDK client's `Timeout`
+elapses, and that body is closed once.
 Calling `Configuration.HTTPClient.Do` directly with `GetBody` set closes the
 body that attempt replaced. That comparison uses body identity, so a
 value-type wrapper that holds a slice, map, or function does not panic. A

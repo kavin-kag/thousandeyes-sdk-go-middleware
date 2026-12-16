@@ -1499,6 +1499,77 @@ func TestCanceledBufferClosesBodyOnce(t *testing.T) {
 	}
 }
 
+func TestCallAPIBufferHonorsSDKClientTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	t.Run("slow body times out", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+		api := NewAPIClient(NewConfiguration())
+		api.GetConfig().HTTPClient.Timeout = 50 * time.Millisecond
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/slow", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, callErr := api.CallAPI(req)
+			done <- callErr
+		}()
+		select {
+		case err = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("replay buffer ignored SDK client Timeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("fast body succeeds", func(t *testing.T) {
+		api := NewAPIClient(NewConfiguration())
+		api.GetConfig().HTTPClient.Timeout = 2 * time.Second
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/fast", strings.NewReader("ok"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := api.CallAPI(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	})
+}
+
+func TestDirectDoClosesBodyWhenGetBodyFails(t *testing.T) {
+	factoryErr := errors.New("getbody failed")
+	logical := &closeCounter{body: "original"}
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("transport ran after GetBody failure")
+		return nil, nil
+	})}
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/body", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		return nil, factoryErr
+	}
+	_, err = api.GetConfig().HTTPClient.Do(req)
+	if !errors.Is(err, factoryErr) {
+		t.Fatalf("error = %v, want GetBody factory error", err)
+	}
+	if got := logical.closed.Load(); got != 1 {
+		t.Fatalf("GetBody failure close count = %d, want 1", got)
+	}
+}
+
 func TestDirectDoUnhashableBodyDoesNotPanic(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := io.ReadAll(r.Body)

@@ -385,14 +385,17 @@ func (c *APIClient) logResponse(resp *http.Response) error {
 	return nil
 }
 
-func ensureReplayable(req *http.Request) error {
+func ensureReplayable(req *http.Request, ctx context.Context) error {
 	if skipBody(req.Body) {
 		return nil
 	}
 	if req.GetBody != nil {
 		return nil
 	}
-	data, err := readAllWithContext(req.Context(), req.Body)
+	if ctx == nil {
+		ctx = req.Context()
+	}
+	data, err := readAllWithContext(ctx, req.Body)
 	if err != nil {
 		return err
 	}
@@ -445,11 +448,16 @@ func cloneAttempt(req *http.Request) (*http.Request, error) {
 	if req.GetBody != nil {
 		body, err := req.GetBody()
 		if err != nil {
+			if !skipBody(req.Body) {
+				closeReader(req.Body)
+				req.Body = http.NoBody
+			}
 			return nil, err
 		}
-		// CallAPI closes the logical body. Direct HTTPClient.Do does not,
-		// so close the body this attempt replaced. Identity, not ==, so a
-		// value-type wrapper that holds a slice, map, or function does not panic.
+		// CallAPI nils Body and closes the logical body. Direct HTTPClient.Do
+		// does not, so close the body this attempt replaced, including when
+		// GetBody fails. Identity, not ==, so a value-type wrapper that holds
+		// a slice, map, or function does not panic.
 		if !skipBody(req.Body) && !sameReadCloser(req.Body, body) {
 			closeReader(req.Body)
 			req.Body = http.NoBody
