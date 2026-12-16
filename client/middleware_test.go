@@ -425,6 +425,27 @@ func TestReplacedClientPreservesClientTimeout(t *testing.T) {
 	}
 }
 
+type failAfterRead struct {
+	data []byte
+	err  error
+}
+
+func (f *failAfterRead) Read(p []byte) (int, error) {
+	if len(f.data) == 0 {
+		return 0, f.err
+	}
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+	if len(f.data) == 0 {
+		return n, f.err
+	}
+	return n, nil
+}
+
+func (f *failAfterRead) Close() error {
+	return nil
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -1063,6 +1084,42 @@ func TestDebugLogRedactsBearerToken(t *testing.T) {
 	}
 }
 
+func TestDebugLogReturnsBodyReadError(t *testing.T) {
+	readErr := errors.New("debug body read failed")
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	cfg := NewConfiguration()
+	cfg.Debug = true
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       &failAfterRead{data: []byte(`{"ok":true}`), err: readErr},
+			Request:    r,
+		}, nil
+	})}
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/debug", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("error = %v, want the body read error", err)
+	}
+	if resp == nil {
+		t.Fatal("response = nil")
+	}
+	resp.Body.Close()
+	if !strings.Contains(buf.String(), "failed to dump response for debug logging") {
+		t.Fatalf("debug log missing read failure:\n%s", buf.String())
+	}
+}
+
 func TestNewRetryAPIClientReplaysOneShotBody(t *testing.T) {
 	var bodies []string
 	var hits atomic.Int32
@@ -1504,7 +1561,9 @@ func TestSameResponseBodyReplacementClosesOldBody(t *testing.T) {
 	original := &closeCounter{body: "old"}
 	replacement := &closeCounter{body: "new"}
 	resp := callWithResponseBody(t, original, func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+		old := resp.Body
 		resp.Body = replacement
+		_ = old.Close()
 		return resp, err
 	})
 	if got := original.closed.Load(); got != 1 {
@@ -1516,6 +1575,24 @@ func TestSameResponseBodyReplacementClosesOldBody(t *testing.T) {
 	}
 	if got := replacement.closed.Load(); got != 1 {
 		t.Fatalf("returned body close count = %d, want 1", got)
+	}
+}
+
+func TestUnrecognizedWrapperStaysReadable(t *testing.T) {
+	original := &closeCounter{body: "plain-wrap"}
+	resp := callWithResponseBody(t, original, func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+		resp.Body = &plainWrapper{ReadCloser: resp.Body}
+		return resp, err
+	})
+	if got := original.closed.Load(); got != 0 {
+		t.Fatalf("wrapped body close count = %d, want 0 before the caller closes it", got)
+	}
+	body := readAndClose(t, resp)
+	if body != "plain-wrap" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := original.closed.Load(); got != 1 {
+		t.Fatalf("wrapped body close count = %d, want 1", got)
 	}
 }
 
@@ -1575,7 +1652,9 @@ func TestMultipleHooksCloseAbandonedBodyOnce(t *testing.T) {
 	})
 	cfg.WithMiddleware(MiddlewareFuncs{
 		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			old := resp.Body
 			resp.Body = replacement
+			_ = old.Close()
 			return resp, err
 		},
 	})
@@ -1597,7 +1676,9 @@ func TestHookErrorAfterBodyReplacementClosesAbandonedBody(t *testing.T) {
 	cfg.HTTPClient = bodyTransport(original)
 	cfg.WithMiddleware(MiddlewareFuncs{
 		ResponseFunc: func(_ *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+			old := resp.Body
 			resp.Body = replacement
+			_ = old.Close()
 			return resp, hookErr
 		},
 	})
@@ -1636,6 +1717,10 @@ func TestNilResponseAndNilBodyDoNotPanic(t *testing.T) {
 	if err != nil || stop || resp == nil || resp.Body != nil {
 		t.Fatalf("empty body = %v, %v, stop %v", resp, err, stop)
 	}
+}
+
+type plainWrapper struct {
+	io.ReadCloser
 }
 
 type unwrapBody struct {

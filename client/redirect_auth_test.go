@@ -46,6 +46,46 @@ func TestRedirectAuthorizationForwarding(t *testing.T) {
 		}
 	})
 
+	t.Run("ErrUseLastResponse does not rerun hooks", func(t *testing.T) {
+		hits, auth := map[string]int{}, map[string]string{}
+		server := redirectServer(t, hits, auth, "/to-sub", "api.example.test", "/landed")
+		var middlewareCalls atomic.Int32
+		cfg := NewConfiguration().WithAuthToken(token)
+		cfg.Retry = &RetryConfig{Disabled: true}
+		cfg.HTTPClient = &http.Client{
+			Transport: fixedDialTransport(server),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		cfg.WithMiddleware(MiddlewareFuncs{
+			RequestFunc: func(req *http.Request) error {
+				middlewareCalls.Add(1)
+				req.Header.Set("Authorization", "Bearer "+token)
+				return nil
+			},
+		})
+		api := NewAPIClient(cfg)
+		req := redirectRequest(t, api, server, "example.test", "/to-sub")
+		resp, err := api.CallAPI(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
+		}
+		resp.Body.Close()
+		if middlewareCalls.Load() != 1 {
+			t.Fatalf("middleware calls = %d, want 1", middlewareCalls.Load())
+		}
+		if hits["/landed"] != 0 {
+			t.Fatalf("landed hits = %d, want 0", hits["/landed"])
+		}
+		if auth["/landed"] != "" {
+			t.Fatalf("landed Authorization = %q, want empty", auth["/landed"])
+		}
+	})
+
 	t.Run("CheckRedirect stops the redirect", func(t *testing.T) {
 		hits, auth := map[string]int{}, map[string]string{}
 		server := redirectServer(t, hits, auth, "/to-sub", "api.example.test", "/landed")

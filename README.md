@@ -300,8 +300,14 @@ hook closer to the transport. The hook registered first runs last. If any hook
 introduced an error, the SDK keeps that failure even when a later hook returns
 nil, and it makes only one attempt. A nil error from every hook can carry a
 replacement response, which the caller receives and which the SDK treats as a
-successful attempt. When a hook replaces or drops a response, the SDK closes
-the body the caller will not read and leaves the returned body open. Through
+successful attempt. When a hook drops a response, the SDK closes the body the caller
+will not read. Returning a new `*http.Response` whose body does not unwrap
+to the previous body also discards that previous body, and the SDK closes
+it. Wrapping `resp.Body` on the same response in an `io.ReadCloser` does
+not close the network body, so later reads still succeed.
+`Unwrap() io.ReadCloser` is not required for that. If you replace `Body`
+on the same response, close the previous body yourself. The body returned
+to the caller stays open. Through
 the SDK HTTP client, a new response-hook error comes back with a nil response:
 `net/http` discards a response paired with a transport error, and the SDK
 closes that body first. With retries enabled the error text includes
@@ -484,10 +490,11 @@ Go leaves it off.
 `CheckRedirect` on your client runs before the next hop. Returning
 `http.ErrUseLastResponse` does not send that next request. Go returns the
 redirect response with its body still open and a nil error. Returning any
-other error stops the redirect and returns that error. The SDK does not follow
-the redirect after `CheckRedirect` stops it. The retry layer's own
-`CheckRedirect` returns `http.ErrUseLastResponse` so the retry client does not
-follow a response your client has already finished.
+other error stops the redirect and returns that error. The SDK HTTP client
+does not follow a redirect your client already finished, including when
+retries are disabled. Following it again would run request hooks a second
+time and can put `Authorization` back after Go stripped it. The retry
+layer's own `CheckRedirect` also returns `http.ErrUseLastResponse`.
 
 To drop `Authorization` on every host change, including a subdomain, set
 `CheckRedirect` on the client you pass to the SDK:
@@ -525,7 +532,9 @@ attempts can send up to 15 requests. Keep retries in one layer.
 
 `Debug` logs the request once before it is sent and the final response once,
 not each retry attempt. `Authorization` and other credential headers are
-redacted. Separately, the retry layer writes a line to standard error for each
+redacted. If reading the response body for that dump fails, the call
+returns the read error instead of treating the partial bytes as a successful
+response. Separately, the retry layer writes a line to standard error for each
 request and each retry. Those lines do not include header values.
 
 SDK middleware, described above, runs once per retry attempt. It does not run

@@ -56,8 +56,15 @@ func (e *middlewareHalt) Unwrap() error {
 // even when a later hook returns nil. That introduced error is preserved.
 // errors.Is reports it.
 //
-// A hook that replaces or drops a response closes the body the caller will
-// not read. The body returned to the caller stays open.
+// A hook that drops a response (returns a nil *http.Response) leaves a body
+// the caller will not read; the SDK closes it. A hook that returns a new
+// *http.Response whose body does not unwrap to the previous body also
+// discards that previous body, and the SDK closes it. Wrapping resp.Body
+// on the same *http.Response in an io.ReadCloser does not close the
+// network body. Unwrap() io.ReadCloser is not required for that wrapper
+// to stay readable. A hook that replaces Body on the same response should
+// close the previous body itself. The body returned to the caller stays
+// open.
 //
 // Through the SDK HTTP client, CallAPI returns a nil response for that new
 // error. net/http discards a response paired with a RoundTrip error, so the
@@ -174,6 +181,7 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 	// it and does not allow another attempt.
 	var introduced error
 	for i := len(chain) - 1; i >= 0; i-- {
+		previousResp := resp
 		previousBody := ensureOnceBody(resp)
 		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
@@ -184,9 +192,12 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 		if nextResp != nil {
 			nextBody = nextResp.Body
 		}
-		// Close a body the caller will not read. A replacement that unwraps
-		// back to this body still needs it, so that body stays open.
-		if abandonedBody(previousBody, nextBody) {
+		// Close a body the caller will not read. A wrapper on the same
+		// *http.Response, with or without Unwrap(), still needs the
+		// network body. A new *http.Response that unwraps back to this
+		// body still needs it too. Hooks that replace Body on the same
+		// response close the previous body themselves.
+		if abandonedBody(previousResp, previousBody, nextResp, nextBody) {
 			closeReader(previousBody)
 		}
 		resp, err = nextResp, nextErr
@@ -215,11 +226,22 @@ func ensureOnceBody(resp *http.Response) io.ReadCloser {
 	return wrapped
 }
 
-func abandonedBody(previous, next io.ReadCloser) bool {
+func abandonedBody(previousResp *http.Response, previous io.ReadCloser, nextResp *http.Response, next io.ReadCloser) bool {
 	if previous == nil || previous == http.NoBody || previous == next {
 		return false
 	}
-	return !bodyDependsOn(next, previous)
+	if next == nil || next == http.NoBody {
+		return true
+	}
+	if bodyDependsOn(next, previous) {
+		return false
+	}
+	// Same response, different body, no Unwrap: treat it as a wrapper so
+	// later reads do not fail with "http: read on closed response body".
+	if previousResp != nil && previousResp == nextResp {
+		return false
+	}
+	return true
 }
 
 func bodyDependsOn(body, original io.ReadCloser) bool {
@@ -305,16 +327,16 @@ func (c *APIClient) logRequest(req *http.Request) {
 	log.Printf("\n%s\n", string(dump))
 }
 
-func (c *APIClient) logResponse(resp *http.Response) {
+func (c *APIClient) logResponse(resp *http.Response) error {
 	if c.cfg == nil || !c.cfg.Debug || resp == nil || resp.Body == nil {
-		return
+		return nil
 	}
 	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil {
 		log.Printf("failed to dump response for debug logging: %v", err)
-		return
+		return err
 	}
 	dumpResp := *resp
 	dumpResp.Header = resp.Header.Clone()
@@ -322,9 +344,10 @@ func (c *APIClient) logResponse(resp *http.Response) {
 	dump, err := httputil.DumpResponse(&dumpResp, true)
 	if err != nil {
 		log.Printf("failed to dump response for debug logging: %v", err)
-		return
+		return err
 	}
 	log.Printf("\n%s\n", string(redactSensitiveData(dump)))
+	return nil
 }
 
 func ensureReplayable(req *http.Request) error {

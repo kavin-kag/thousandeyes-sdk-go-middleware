@@ -124,10 +124,13 @@ func (c *APIClient) retryLayerFor(transport *sdkTransport) http.RoundTripper {
 // CallAPI executes one logical API call.
 // SDK retries, when enabled, run inside the HTTP client created by NewAPIClient.
 // Middleware runs once per attempt from that retry layer, on a header clone, and
-// does not run again when that attempt follows a redirect. A caller-supplied
-// client that replaces the SDK client is used once, still with middleware, and
-// without the SDK retry layer. Transport and redirect errors from that client
-// are the *url.Error values its Do method returns.
+// does not run again when that attempt follows a redirect. The SDK HTTP client
+// does not follow a redirect the supplied client already finished. A
+// caller-supplied client that replaces the SDK client is used once, still with
+// middleware, and without the SDK retry layer. Transport and redirect errors
+// from that client are the *url.Error values its Do method returns. When Debug
+// is on, a failed response-body read for the dump is returned instead of a
+// successful call with partial bytes.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
@@ -157,7 +160,13 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 		resp, err = clientRoundTripper{client: httpClient}.RoundTrip(outgoing)
 	}
 	if c.cfg != nil && c.cfg.Debug {
-		c.logResponse(resp)
+		if dumpErr := c.logResponse(resp); dumpErr != nil {
+			if err == nil {
+				err = dumpErr
+			} else {
+				err = errors.Join(err, dumpErr)
+			}
+		}
 	}
 	return resp, err
 }

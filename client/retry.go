@@ -87,6 +87,12 @@ func newSDKHTTPClient(httpClient *http.Client, retry *RetryConfig) *http.Client 
 		base = retryablehttp.NewClient().HTTPClient
 	}
 	sdkClient.Transport = &sdkTransport{base: base, defaultLayer: newRetryLayer(base, retry)}
+	// The supplied client already applied its redirect policy, including
+	// http.ErrUseLastResponse. Do not follow that 3xx again: a second hop
+	// would rerun request hooks and can put Authorization back after Go
+	// stripped it. This matters with retries disabled, when this client is
+	// the one CallAPI uses.
+	sdkClient.CheckRedirect = useLastResponse
 	return sdkClient
 }
 
@@ -155,7 +161,8 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 	if c.unwrapURLError && err != nil {
 		// Do returns a response with an error only when CheckRedirect fails,
 		// and that response body is already closed. The calling http.Client
-		// wraps the error again, so return the inner error.
+		// wraps the error again, so return the inner error. The caller must
+		// not follow a 3xx this Do already finished.
 		if urlErr, ok := err.(*url.Error); ok {
 			response, err = nil, urlErr.Err
 		}
