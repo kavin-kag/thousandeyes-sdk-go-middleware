@@ -185,10 +185,19 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 		return nil, errors.New("client: request is nil")
 	}
 	httpClient := c.currentHTTPClient()
+	ctx := request.Context()
 	if c.needsReplayableBody(httpClient) {
-		ctx, cancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
-		err := ensureReplayable(request, ctx)
-		if cancel != nil {
+		bufCtx, cancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
+		err := ensureReplayable(request, bufCtx)
+		// A Timeout on the SDK wrapper covers buffering and Do together.
+		// A Timeout only on the supplied inner client stays per-attempt, so
+		// that buffer deadline is not kept on the outgoing request.
+		if httpClient.Timeout > 0 {
+			ctx = bufCtx
+			if cancel != nil {
+				defer cancel()
+			}
+		} else if cancel != nil {
 			cancel()
 		}
 		if err != nil {
@@ -207,7 +216,7 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 		defer closeReader(logicalBody)
 	}
 
-	outgoing := request.WithContext(context.WithValue(request.Context(), apiClientKey{}, c))
+	outgoing := request.WithContext(context.WithValue(ctx, apiClientKey{}, c))
 	var resp *http.Response
 	var err error
 	if isSDKClient(httpClient) {

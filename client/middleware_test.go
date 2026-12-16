@@ -1544,6 +1544,49 @@ func TestCallAPIBufferHonorsSDKClientTimeout(t *testing.T) {
 	})
 }
 
+func TestCallAPITimeoutCoversBufferAndDo(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(40 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_, _ = pw.Write([]byte("body"))
+		_ = pw.Close()
+	}()
+
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient.Timeout = 50 * time.Millisecond
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/buffer-and-do", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, callErr := api.CallAPI(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- callErr
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallAPI hung; SDK Timeout did not cover buffer and Do together")
+	}
+	if err == nil {
+		t.Fatal("CallAPI succeeded, want timeout covering buffer and Do")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func TestCallAPIBufferHonorsSuppliedClientTimeout(t *testing.T) {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
