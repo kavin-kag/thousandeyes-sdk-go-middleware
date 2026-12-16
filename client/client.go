@@ -179,28 +179,33 @@ func replayBufferContext(parent context.Context, timeout time.Duration) (context
 // client also bounds that buffer read if the request context has no
 // earlier deadline. If that Timeout is 0, a Timeout on the caller-supplied
 // inner client still bounds the buffer read. That Timeout is not copied
-// onto the SDK wrapper.
+// onto the SDK wrapper. A wrapper Timeout used for buffering is kept on
+// the outgoing request until the response body is closed or reaches EOF,
+// matching http.Client.Timeout. Failed calls cancel that context immediately.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
 	}
 	httpClient := c.currentHTTPClient()
 	ctx := request.Context()
+	var cancel context.CancelFunc
 	if c.needsReplayableBody(httpClient) {
-		bufCtx, cancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
+		bufCtx, bufCancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
 		err := ensureReplayable(request, bufCtx)
-		// A Timeout on the SDK wrapper covers buffering and Do together.
-		// A Timeout only on the supplied inner client stays per-attempt, so
-		// that buffer deadline is not kept on the outgoing request.
+		// A Timeout on the SDK wrapper covers buffering, Do, and the
+		// response body. A Timeout only on the supplied inner client stays
+		// per-attempt, so that buffer deadline is not kept on the outgoing
+		// request.
 		if httpClient.Timeout > 0 {
 			ctx = bufCtx
-			if cancel != nil {
-				defer cancel()
-			}
-		} else if cancel != nil {
-			cancel()
+			cancel = bufCancel
+		} else if bufCancel != nil {
+			bufCancel()
 		}
 		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
 			return nil, err
 		}
 	}
@@ -233,6 +238,44 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 			}
 		}
 	}
+	return attachTimeoutCancel(resp, err, cancel)
+}
+
+// cancelOnClose keeps a Timeout context alive until the caller finishes the
+// response body. Generated Execute methods read the body after CallAPI returns.
+type cancelOnClose struct {
+	body   io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelOnClose) Read(p []byte) (int, error) {
+	n, err := c.body.Read(p)
+	if err != nil {
+		c.once.Do(c.cancel)
+	}
+	return n, err
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.body.Close()
+	c.once.Do(c.cancel)
+	return err
+}
+
+func (c *cancelOnClose) Unwrap() io.ReadCloser {
+	return c.body
+}
+
+func attachTimeoutCancel(resp *http.Response, err error, cancel context.CancelFunc) (*http.Response, error) {
+	if cancel == nil {
+		return resp, err
+	}
+	if err != nil || resp == nil || skipBody(resp.Body) {
+		cancel()
+		return resp, err
+	}
+	resp.Body = &cancelOnClose{body: resp.Body, cancel: cancel}
 	return resp, err
 }
 

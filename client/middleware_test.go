@@ -1587,6 +1587,45 @@ func TestCallAPITimeoutCoversBufferAndDo(t *testing.T) {
 	}
 }
 
+func TestCallAPITimeoutStaysUntilBodyCloses(t *testing.T) {
+	headersSent := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(headersSent)
+		time.Sleep(100 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(server.Close)
+
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient.Timeout = 2 * time.Second
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/slow-body", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatalf("CallAPI() error = %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	select {
+	case <-headersSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not flush headers")
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading body after CallAPI returned: %v", err)
+	}
+	if string(body) != `{"ok":true}` {
+		t.Fatalf("body = %s, want {\"ok\":true}", body)
+	}
+}
+
 func TestCallAPIBufferHonorsSuppliedClientTimeout(t *testing.T) {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
