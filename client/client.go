@@ -121,6 +121,16 @@ func (c *APIClient) retryLayerFor(transport *sdkTransport) http.RoundTripper {
 	return c.retryLayer
 }
 
+// needsReplayableBody is true only when this call can run more than one
+// attempt. A disabled retry config, or a replaced non-SDK HTTP client, sends
+// the body once, so the request is not buffered first.
+func (c *APIClient) needsReplayableBody(httpClient *http.Client) bool {
+	if c.retry != nil && c.retry.Disabled {
+		return false
+	}
+	return isSDKClient(httpClient)
+}
+
 // CallAPI executes one logical API call.
 // SDK retries, when enabled, run inside the HTTP client created by NewAPIClient.
 // Middleware runs once per attempt from that retry layer, on a header clone, and
@@ -130,14 +140,16 @@ func (c *APIClient) retryLayerFor(transport *sdkTransport) http.RoundTripper {
 // middleware, and without the SDK retry layer. Transport and redirect errors
 // from that client are the *url.Error values its Do method returns. When Debug
 // is on, a failed response-body read for the dump is returned instead of a
-// successful call with partial bytes. When retries are disabled, CallAPI does
-// not buffer a one-shot request body before the attempt, so a canceled
-// context can fail the call without waiting on an unread pipe.
+// successful call with partial bytes. When retries are disabled, or the
+// active HTTP client is not an SDK client, CallAPI does not buffer a
+// one-shot request body before the attempt, so a canceled context or that
+// client's Timeout can fail the call without waiting on an unread pipe.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")
 	}
-	if c.retry == nil || !c.retry.Disabled {
+	httpClient := c.currentHTTPClient()
+	if c.needsReplayableBody(httpClient) {
 		if err := ensureReplayable(request); err != nil {
 			return nil, err
 		}
@@ -155,7 +167,6 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	}
 
 	outgoing := request.WithContext(context.WithValue(request.Context(), apiClientKey{}, c))
-	httpClient := c.currentHTTPClient()
 	var resp *http.Response
 	var err error
 	if isSDKClient(httpClient) {

@@ -48,15 +48,17 @@ func (e *middlewareHalt) Unwrap() error {
 // When Request returns an error, later request hooks are skipped, the transport
 // is not called, and the SDK does not retry. Response is then called in reverse
 // order only for hooks whose Request completed. The original Request error is
-// preserved: errors.Is reports it even if an unwind hook also fails.
+// preserved: errors.Is reports it even if an unwind hook also fails. A fallback
+// response returned during that unwind is discarded and its body is closed.
 //
 // Response may replace the response and the error. Every response hook runs,
 // in reverse registration order, including when a hook returns a new error.
 // Each hook receives the response and error returned by the hook closer to
 // the transport. Return the error argument unchanged to keep the SDK retry
-// decision. If any hook introduces an error, the SDK makes only one attempt,
-// even when a later hook returns nil. That introduced error is preserved.
-// errors.Is reports it.
+// decision. Unchanged is identity of that error value, so a concrete type
+// that holds a slice, map, or function does not panic. If any hook
+// introduces an error, the SDK makes only one attempt, even when a later
+// hook returns nil. That introduced error is preserved. errors.Is reports it.
 //
 // A hook that drops a response (returns a nil *http.Response) leaves a body
 // the caller will not read; the SDK closes it. A hook that returns a new
@@ -165,8 +167,11 @@ func runRequestHooks(chain []Middleware, req *http.Request) error {
 func unwindRequestHooks(chain []Middleware, req *http.Request, reqErr error) error {
 	var secondary error
 	for i := len(chain) - 1; i >= 0; i-- {
-		_, hookErr := chain[i].Response(req, nil, reqErr)
-		if hookErr != nil && hookErr != reqErr && !errors.Is(hookErr, reqErr) {
+		resp, hookErr := chain[i].Response(req, nil, reqErr)
+		if resp != nil {
+			closeReader(resp.Body)
+		}
+		if hookErr != nil && !sameError(hookErr, reqErr) && !errors.Is(hookErr, reqErr) {
 			secondary = errors.Join(secondary, hookErr)
 		}
 	}
@@ -187,7 +192,7 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 		previousBody := ensureOnceBody(resp)
 		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
-		if nextErr != nil && nextErr != inErr && introduced == nil {
+		if nextErr != nil && !sameError(nextErr, inErr) && introduced == nil {
 			introduced = nextErr
 		}
 		var nextBody io.ReadCloser
@@ -229,7 +234,10 @@ func ensureOnceBody(resp *http.Response) io.ReadCloser {
 }
 
 func abandonedBody(previousResp *http.Response, previous io.ReadCloser, nextResp *http.Response, next io.ReadCloser) bool {
-	if previous == nil || previous == http.NoBody || previous == next {
+	if previous == nil || previous == http.NoBody {
+		return false
+	}
+	if ifaceWords(unsafe.Pointer(&previous)) == ifaceWords(unsafe.Pointer(&next)) {
 		return false
 	}
 	if next == nil || next == http.NoBody {
@@ -252,7 +260,7 @@ func bodyDependsOn(body, original io.ReadCloser) bool {
 	}
 	originals := map[[2]uintptr]struct{}{}
 	for current := original; current != nil; current = unwrapReadCloser(current) {
-		id := readCloserID(current)
+		id := ifaceWords(unsafe.Pointer(&current))
 		if _, seen := originals[id]; seen {
 			break
 		}
@@ -260,7 +268,7 @@ func bodyDependsOn(body, original io.ReadCloser) bool {
 	}
 	seen := map[[2]uintptr]struct{}{}
 	for current := body; current != nil; current = unwrapReadCloser(current) {
-		id := readCloserID(current)
+		id := ifaceWords(unsafe.Pointer(&current))
 		if _, already := seen[id]; already {
 			return false
 		}
@@ -272,14 +280,19 @@ func bodyDependsOn(body, original io.ReadCloser) bool {
 	return false
 }
 
-// readCloserID identifies a body without using it as a map key. Wrappers that
-// hold a slice, map, or function are not comparable and would panic as keys.
-func readCloserID(r io.ReadCloser) [2]uintptr {
+// ifaceWords identifies an interface value without using it as a map key or
+// comparing it with ==. Concrete types that hold a slice, map, or function
+// are not comparable and would panic.
+func ifaceWords(p unsafe.Pointer) [2]uintptr {
 	type eface struct {
 		typ, ptr unsafe.Pointer
 	}
-	e := *(*eface)(unsafe.Pointer(&r))
+	e := *(*eface)(p)
 	return [2]uintptr{uintptr(e.typ), uintptr(e.ptr)}
+}
+
+func sameError(a, b error) bool {
+	return ifaceWords(unsafe.Pointer(&a)) == ifaceWords(unsafe.Pointer(&b))
 }
 
 func unwrapReadCloser(body io.ReadCloser) io.ReadCloser {

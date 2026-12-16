@@ -290,11 +290,13 @@ adds hooks to one API client.
 A request hook error skips later request hooks, does not call the transport,
 and does not retry. Response hooks then run, in reverse order, only for hooks
 whose request hook completed. The original error is still returned if an unwind
-hook fails. The SDK closes the unsent body; hooks must not close it.
+hook fails. The SDK closes the unsent body; hooks must not close it. A fallback
+response returned during that unwind is discarded and its body is closed.
 
 Return the response-hook error argument unchanged to keep the normal retry
-decision. Any other non-nil error stops retries, and `errors.Is` still reports
-that error. A new error does not skip the remaining response hooks: they still
+decision. That check uses the error value's identity, so an error whose
+concrete type holds a slice, map, or function does not panic. Any other
+non-nil error stops retries, and `errors.Is` still reports that error. A new error does not skip the remaining response hooks: they still
 run in reverse order, and each receives the response and error returned by the
 hook closer to the transport. The hook registered first runs last. If any hook
 introduced an error, the SDK keeps that failure even when a later hook returns
@@ -478,8 +480,11 @@ Timeouts apply at two levels:
 
 With `Disabled: true`, each request is sent once through your client.
 `CallAPI` does not buffer a one-shot request body first, so a canceled
-context can fail immediately even when the body is an unread pipe. When
-retries are enabled, buffering stops if that context is canceled. Calling
+context can fail immediately even when the body is an unread pipe. The same
+skip applies when you replace `Configuration.HTTPClient` with a client the
+SDK did not create: that path also sends once, so the replaced client's
+`Timeout` can end the call. When retries are enabled on the SDK client,
+buffering stops if that context is canceled. Calling
 `Configuration.HTTPClient.Do` directly with `GetBody` set closes the body
 that attempt replaced.
 

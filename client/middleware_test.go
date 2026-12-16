@@ -1153,6 +1153,15 @@ func TestNewRetryAPIClientReplaysOneShotBody(t *testing.T) {
 	}
 }
 
+type unhashableError struct {
+	extra []byte
+	msg   string
+}
+
+func (e unhashableError) Error() string {
+	return e.msg
+}
+
 func TestUnhashableWrapperDoesNotPanic(t *testing.T) {
 	original := &closeCounter{body: "unhashable"}
 	resp := callWithResponseBody(t, original, func(req *http.Request, resp *http.Response, _ error) (*http.Response, error) {
@@ -1167,6 +1176,145 @@ func TestUnhashableWrapperDoesNotPanic(t *testing.T) {
 	if body != "unhashable" {
 		t.Fatalf("body = %q", body)
 	}
+}
+
+func TestUnhashableResponseHookErrorDoesNotPanic(t *testing.T) {
+	hookErr := unhashableError{extra: []byte("meta"), msg: "from inner"}
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.Retry = &RetryConfig{Disabled: true}
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, err
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, _ error) (*http.Response, error) {
+			return resp, hookErr
+		},
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/hook", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.CallAPI(req)
+	if err == nil || !strings.Contains(err.Error(), hookErr.Error()) {
+		t.Fatalf("error = %v, want %q", err, hookErr)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", hits.Load())
+	}
+}
+
+func TestUnhashableRequestHookErrorDoesNotPanicOnUnwind(t *testing.T) {
+	reqErr := unhashableError{extra: []byte("meta"), msg: "stop before send"}
+	var transportHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transportHits.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	cfg := NewConfiguration()
+	cfg.HTTPClient = server.Client()
+	cfg.WithMiddleware(MiddlewareFuncs{
+		ResponseFunc: func(_ *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			return resp, err
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error { return reqErr },
+	})
+	api := NewAPIClient(cfg)
+	req, err := api.PrepareRequest(server.URL+"/nope", http.MethodGet, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("expected no response")
+	}
+	if err == nil || !strings.Contains(err.Error(), reqErr.Error()) {
+		t.Fatalf("error = %v, want %q", err, reqErr)
+	}
+	if transportHits.Load() != 0 {
+		t.Fatal("transport ran after request hook failure")
+	}
+}
+
+func TestUnwindRequestHooksClosesDiscardedResponse(t *testing.T) {
+	fallback := &closeCounter{body: "fallback"}
+	requestErr := errors.New("stop before send")
+	cfg := NewConfiguration()
+	cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("transport ran after request hook failure")
+		return nil, nil
+	})}
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error { return nil },
+		ResponseFunc: func(_ *http.Request, _ *http.Response, err error) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       fallback,
+			}, err
+		},
+	})
+	cfg.WithMiddleware(MiddlewareFuncs{
+		RequestFunc: func(*http.Request) error { return requestErr },
+	})
+	api := NewAPIClient(cfg)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/nope", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if resp != nil {
+		t.Fatal("expected no response")
+	}
+	if !errors.Is(err, requestErr) {
+		t.Fatalf("error = %v, want request hook error", err)
+	}
+	if got := fallback.closed.Load(); got != 1 {
+		t.Fatalf("discarded unwind body close count = %d, want 1", got)
+	}
+}
+
+func TestCallAPISkipsBufferingWhenHTTPClientReplaced(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	go func() {
+		select {
+		case <-started:
+			_, _ = pw.Write([]byte("streamed"))
+			_ = pw.Close()
+		case <-time.After(2 * time.Second):
+			_ = pw.CloseWithError(errors.New("handler never started"))
+		}
+	}()
+	api := NewAPIClient(NewConfiguration())
+	api.GetConfig().HTTPClient = server.Client()
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/pipe", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := api.CallAPI(req)
+	if err != nil {
+		t.Fatalf("CallAPI() = %v, want streamed body through replaced client", err)
+	}
+	resp.Body.Close()
 }
 
 func TestCallAPISkipsBufferingWhenRetriesDisabled(t *testing.T) {
