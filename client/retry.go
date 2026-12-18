@@ -126,7 +126,33 @@ func (t *sdkTransport) RoundTrip(request *http.Request) (*http.Response, error) 
 	if apiClient, ok := request.Context().Value(apiClientKey{}).(*APIClient); ok {
 		return apiClient.retryLayerFor(t).RoundTrip(request)
 	}
+	if _, retrying := t.defaultLayer.(*retryablehttp.RoundTripper); retrying {
+		// CallAPI buffers a one-shot body before it gets here. A caller that
+		// uses this client directly has not, and retryablehttp would read the
+		// body with a read that ignores the context.
+		replayable, err := replayableCopy(request)
+		if err != nil {
+			return nil, err
+		}
+		request = replayable
+	}
 	return t.defaultLayer.RoundTrip(request)
+}
+
+// replayableCopy returns request itself when its body can already be sent
+// again or is empty. Otherwise it returns a copy whose body was read into
+// memory by a read that ends when the request context ends, even if the body's
+// Read stays blocked after Close. The caller's request is not modified; its
+// body is read and closed, which RoundTrip allows.
+func replayableCopy(request *http.Request) (*http.Request, error) {
+	if skipBody(request.Body) || request.GetBody != nil {
+		return request, nil
+	}
+	buffered := request.WithContext(request.Context())
+	if err := ensureReplayable(buffered, request.Context()); err != nil {
+		return nil, err
+	}
+	return buffered, nil
 }
 
 // clientRoundTripper sends each request once through an http.Client. Used as

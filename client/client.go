@@ -56,6 +56,11 @@ type Service struct {
 
 // NewRetryAPIClient returns an HTTP client that wraps httpClient with the SDK
 // default retry behavior. httpClient is not modified.
+//
+// A request body that cannot be read twice, such as a pipe, is read into
+// memory before the first attempt so it can be sent again. That read ends when
+// the request context is done or the client's Timeout passes, even if closing
+// the body does not unblock a pending Read.
 func NewRetryAPIClient(httpClient *http.Client) *http.Client {
 	return newSDKHTTPClient(httpClient, nil)
 }

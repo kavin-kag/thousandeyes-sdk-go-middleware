@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -675,4 +676,92 @@ func cloneMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// The SDK decodes JSON as UTF-8 only. An Accept override that asks for any
+// other JSON charset is rejected before a request is sent, in every form the
+// header can take.
+func TestAcceptCharsetPolicy(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	media := OperationMedia{
+		ContentTypes: []string{"application/json"},
+		Accepts:      []string{"application/hal+json", "application/json", "application/problem+json"},
+	}
+	const defaultAccept = "application/hal+json,application/json,application/problem+json"
+	newRequest := func(t *testing.T) *http.Request {
+		t.Helper()
+		req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, `{"name":"n"}`, map[string]string{
+			"Content-Type": "application/json",
+			"Accept":       defaultAccept,
+		}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	const charsetReason = "is not supported for JSON"
+	rejected := []struct {
+		name   string
+		accept []string
+		// reason is set when the charset policy rejects the value. It is empty
+		// when the value is rejected earlier, for example as invalid syntax.
+		reason string
+	}{
+		{name: "utf-16", accept: []string{"application/json; charset=utf-16"}, reason: charsetReason},
+		{name: "upper case", accept: []string{"application/json; charset=UTF-16"}, reason: charsetReason},
+		{name: "quoted", accept: []string{`application/json; charset="utf-16"`}, reason: charsetReason},
+		{name: "utf-16le", accept: []string{"application/json; charset=utf-16le"}, reason: charsetReason},
+		{name: "utf-16be", accept: []string{"application/json; charset=utf-16be"}, reason: charsetReason},
+		{name: "utf-32", accept: []string{"application/json; charset=utf-32"}, reason: charsetReason},
+		{name: "iso-8859-1", accept: []string{"application/json; charset=iso-8859-1"}, reason: charsetReason},
+		{name: "empty charset", accept: []string{`application/json; charset=""`}, reason: charsetReason},
+		{name: "after q", accept: []string{"application/json; q=0.9; charset=utf-16"}, reason: charsetReason},
+		{name: "hal+json", accept: []string{"application/hal+json; charset=utf-16"}, reason: charsetReason},
+		{name: "problem+json", accept: []string{"application/problem+json; charset=utf-16"}, reason: charsetReason},
+		{name: "later list entry", accept: []string{"application/json, application/problem+json; charset=utf-16"}, reason: charsetReason},
+		{name: "later header line", accept: []string{"application/json", "application/json; charset=utf-16"}, reason: charsetReason},
+		{name: "extended parameter", accept: []string{"application/json; charset*=UTF-8''utf-16"}, reason: charsetReason},
+		{name: "duplicate parameter", accept: []string{"application/json; charset=utf-8; charset=utf-16"}},
+		{name: "charset without value", accept: []string{"application/json; charset"}},
+	}
+	for _, test := range rejected {
+		t.Run("rejects "+test.name, func(t *testing.T) {
+			req := newRequest(t)
+			_, err := ApplyCallOptions(req, CallOptions{}.WithHeaderValues("Accept", test.accept...), media)
+			if err == nil {
+				t.Fatalf("Accept %q was accepted", test.accept)
+			}
+			if test.reason != "" && !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("error = %v, want it to contain %q", err, test.reason)
+			}
+			if got := req.Header.Get("Accept"); got != defaultAccept {
+				t.Fatalf("a rejected call changed Accept to %q", got)
+			}
+		})
+	}
+
+	accepted := []struct {
+		name   string
+		accept []string
+	}{
+		{name: "no charset", accept: []string{"application/json"}},
+		{name: "utf-8", accept: []string{"application/json; charset=utf-8"}},
+		{name: "upper case", accept: []string{"application/json; charset=UTF-8"}},
+		{name: "quoted", accept: []string{`application/json; charset="utf-8"`}},
+		{name: "with q", accept: []string{"application/json; charset=utf-8; q=0.5"}},
+		{name: "list", accept: []string{"application/hal+json; charset=utf-8, application/json;q=0.2"}},
+		{name: "header lines", accept: []string{"application/json", "application/problem+json; charset=utf-8"}},
+	}
+	for _, test := range accepted {
+		t.Run("accepts "+test.name, func(t *testing.T) {
+			got, err := ApplyCallOptions(newRequest(t), CallOptions{}.WithHeaderValues("Accept", test.accept...), media)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if values := got.Header.Values("Accept"); !slices.Equal(values, test.accept) {
+				t.Fatalf("Accept = %q, want %q", values, test.accept)
+			}
+		})
+	}
 }

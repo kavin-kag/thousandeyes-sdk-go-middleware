@@ -225,6 +225,15 @@ from that configuration afterwards. `NewAPIClient` copies the hook list, so a
 client keeps the hooks it had when it was created. `APIClient.Use` adds hooks to
 one client and changes neither the configuration nor any other client.
 
+The hooks belong to the `*Configuration` you registered them on, not to the
+struct value. A copy made with `copied := *configuration` does not carry them,
+so call `WithMiddleware` on the copy; the two configurations then stay
+independent. The SDK keeps registered hooks, and the configuration they belong
+to, for the life of the process, so register them on a configuration you create
+once and share. A configuration that never registers middleware is not kept.
+For a client you create per request, call `APIClient.Use` instead: it keeps
+nothing outside the client.
+
 The SDK does not wrap or modify your `Transport`. `NewAPIClient` puts an SDK
 HTTP client around the client you supply and shares that client's transport,
 redirect policy, cookie jar, and connection pool. Creating another API client
