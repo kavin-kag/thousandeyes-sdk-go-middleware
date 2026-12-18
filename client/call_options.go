@@ -398,9 +398,6 @@ func splitMediaTypeList(value string) ([]string, error) {
 		return nil, errors.New("unterminated quoted string")
 	}
 	if current.Len() == 0 {
-		if len(parts) == 0 {
-			return nil, errors.New("empty media type")
-		}
 		return nil, errors.New("empty media type")
 	}
 	part := strings.TrimSpace(current.String())

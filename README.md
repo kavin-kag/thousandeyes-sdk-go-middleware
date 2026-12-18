@@ -227,11 +227,12 @@ one client and changes neither the configuration nor any other client.
 
 The hooks belong to the `*Configuration` you registered them on, not to the
 struct value. A copy made with `copied := *configuration` does not carry them,
-so call `WithMiddleware` on the copy; the two configurations then stay
-independent. The SDK keeps registered hooks, and the configuration they belong
-to, for the life of the process, so register them on a configuration you create
-once and share. A configuration that never registers middleware is not kept.
-For a client you create per request, call `APIClient.Use` instead: it keeps
+so call `WithMiddleware` on the copy.
+
+Known limitation: the SDK keeps a configuration that has registered middleware,
+and its hooks, for the life of the process. A configuration that never registers
+middleware is not kept. Register hooks on a configuration you create once and
+share. For a client you create per request, call `APIClient.Use`, which keeps
 nothing outside the client.
 
 The SDK does not wrap or modify your `Transport`. `NewAPIClient` puts an SDK
@@ -455,10 +456,11 @@ API client keeps the `Retry` settings it was created with, and the retry layer
 is never added twice. Other configuration fields, such as `AuthToken`, are also
 shared, so a refreshed token applies to all of them. If you replace
 `HTTPClient` through `GetConfig()` with an `http.Client` that the SDK did not
-create, requests go through that client as-is, without SDK retries. If you
-replace it with the `HTTPClient` of another configuration, which the SDK
-created, requests go through that client but use the retry settings of the API
-client that sends them, not those of the other configuration.
+create, requests go through that client once, without SDK retries; this API
+client's middleware still runs. If you replace it with the `HTTPClient` of
+another configuration, which the SDK created, requests go through that client
+but use the retry settings of the API client that sends them, not those of the
+other configuration.
 
 Timeouts apply at two levels:
 
@@ -469,9 +471,9 @@ Timeouts apply at two levels:
   waits between them, for every API client that uses the configuration. A
   context deadline does the same for a single call.
 
-With `Disabled: true`, each request is sent once through your client.
-Redirects behave as in earlier versions: if your client's `CheckRedirect`
-returns `http.ErrUseLastResponse`, the SDK still follows the redirect.
+With `Disabled: true`, each request is sent once through your client. Redirects
+are handled by the HTTP client you supply, whether retries are enabled or
+disabled; see [Redirects and Authorization](#redirects-and-authorization).
 
 If your client or its transport also retries requests, the attempts multiply.
 For example, a transport that tries each request 3 times behind the SDK's 5
@@ -533,15 +535,15 @@ Middleware still runs once for the SDK attempt, not once for each redirect hop.
 
 `Debug` logs the request once before it is sent and the final response once,
 not each retry attempt. Separately, the retry layer writes a line to standard
-error for each request and each retry. The SDK does not provide request or
-response middleware. To observe every attempt, for example for metrics or
-tracing, wrap the transport of a custom HTTP client; it runs once per attempt.
+error for each request and each retry. To observe every attempt, for example
+for metrics or tracing, register [middleware](#middleware); it runs once for
+each attempt. A custom transport on your own HTTP client also runs once per
+attempt.
 
 The transport of `Configuration.HTTPClient` is no longer a
 `*retryablehttp.RoundTripper`, so code that type-asserts it to set retry hooks
-such as `RequestLogHook` or `ResponseLogHook` no longer works. Use a custom
-transport as described above. Attempt-level hooks in the SDK are planned
-separately (CP-4719).
+such as `RequestLogHook` or `ResponseLogHook` no longer works. Use
+[middleware](#middleware) or a custom transport instead.
 
 ### Custom HTTP client: proxy, TLS, and timeouts
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -186,6 +187,70 @@ func TestDirectDoWithRetriesDisabledStreamsTheBody(t *testing.T) {
 	if got := <-lengths; got != -1 {
 		t.Fatalf("server ContentLength = %d, want -1: the SDK buffered a body it should stream", got)
 	}
+}
+
+// waitForGoroutines fails unless the goroutine count falls back to limit. It
+// polls because a goroutine that was told to stop needs a moment to exit.
+func waitForGoroutines(t *testing.T, limit int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := runtime.NumGoroutine()
+		if got <= limit {
+			return
+		}
+		if time.Now().After(deadline) {
+			stacks := make([]byte, 1<<16)
+			stacks = stacks[:runtime.Stack(stacks, true)]
+			t.Fatalf("%d goroutines remain, want at most %d:\n%s", got, limit, stacks)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDirectDoCancelLeavesNoGoroutinesBehind(t *testing.T) {
+	server := unreachableServer(t)
+	httpClient := NewRetryAPIClient(server.Client())
+	baseline := runtime.NumGoroutine()
+
+	cancelWhileBuffering := func(body io.ReadCloser) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/leak", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := doInBackground(httpClient, req)
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Do stayed blocked after cancel")
+		}
+	}
+
+	// Closing a pipe unblocks its pending Read, so each buffering goroutine
+	// ends on its own.
+	const calls = 20
+	for i := 0; i < calls; i++ {
+		reader, _ := io.Pipe()
+		cancelWhileBuffering(reader)
+	}
+	waitForGoroutines(t, baseline)
+
+	// A body that ignores Close keeps its Read goroutine until Read returns.
+	// Each call still returns, and nothing stays behind once Read is released.
+	stuck := make([]*stuckBody, calls)
+	for i := range stuck {
+		stuck[i] = &stuckBody{unblock: make(chan struct{})}
+		cancelWhileBuffering(stuck[i])
+	}
+	for _, body := range stuck {
+		close(body.unblock)
+	}
+	waitForGoroutines(t, baseline)
 }
 
 func TestReplayableCopy(t *testing.T) {

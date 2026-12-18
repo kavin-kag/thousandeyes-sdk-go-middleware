@@ -187,6 +187,8 @@ func replayBufferContext(parent context.Context, timeout time.Duration) (context
 // onto the SDK wrapper. A wrapper Timeout used for buffering is kept on
 // the outgoing request until the response body is closed or reaches EOF,
 // matching http.Client.Timeout. Failed calls cancel that context immediately.
+// As with http.Client.Do, CallAPI takes ownership of request.Body. It may also
+// set GetBody and ContentLength, so do not reuse the request after the call.
 func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	if request == nil {
 		return nil, errors.New("client: request is nil")

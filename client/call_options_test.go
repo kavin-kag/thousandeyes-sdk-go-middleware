@@ -117,7 +117,6 @@ func TestMediaTypeValidation(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			var hits int
 			req, err := api.PrepareRequest("https://example.test/roles", http.MethodPost, `{"name":"n"}`, map[string]string{
 				"Content-Type": "application/json",
 				"Accept":       "application/hal+json,application/json,application/problem+json",
@@ -133,9 +132,6 @@ func TestMediaTypeValidation(t *testing.T) {
 			if test.wantErr {
 				if err == nil {
 					t.Fatal("expected error")
-				}
-				if hits != 0 {
-					t.Fatal("validation failure issued HTTP")
 				}
 				return
 			}
@@ -491,7 +487,6 @@ func TestContentTypeCharsetAndSingleValue(t *testing.T) {
 			wantErr: "cannot encode",
 		},
 	}
-	var hits int
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			headers := map[string]string{}
@@ -506,9 +501,6 @@ func TestContentTypeCharsetAndSingleValue(t *testing.T) {
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("error = %v, want substring %q", err, test.wantErr)
-				}
-				if hits != 0 {
-					t.Fatal("validation failure issued HTTP")
 				}
 				return
 			}

@@ -75,19 +75,17 @@ func (c *Configuration) WithServerUrl(serverUrl string) *Configuration {
 // WithMiddleware registers middleware for the API clients created from this
 // configuration afterwards. A client keeps the hooks it copied when it was
 // created. Registration is safe for concurrent use, and hooks are never called
-// while the registration lock is held.
+// while the registration lock is held. Calling WithMiddleware with no hooks
+// registers nothing.
 //
 // The hooks belong to this *Configuration, not to the struct value. A copy
-// made with *cfg does not carry them, so call WithMiddleware on the copy. That
-// also keeps the two configurations independent: hooks added to one never
-// reach clients created from the other.
+// made with *cfg does not carry them, so call WithMiddleware on the copy.
 //
-// The SDK keeps registered hooks, and with them this Configuration, for the
-// life of the process. A Configuration that never registers middleware is not
-// kept. Register middleware on a Configuration you create once and share. For
-// a client you create per request, call APIClient.Use instead, which keeps
-// nothing outside the client. Calling WithMiddleware with no hooks registers
-// nothing.
+// Known limitation: the SDK keeps a Configuration that has registered
+// middleware, and its hooks, for the life of the process. A Configuration that
+// never registers middleware is not kept. Register middleware on a
+// Configuration you create once and share. For a client you create per
+// request, call APIClient.Use, which keeps nothing outside the client.
 func (c *Configuration) WithMiddleware(middleware ...Middleware) *Configuration {
 	if c == nil || len(middleware) == 0 {
 		return c
