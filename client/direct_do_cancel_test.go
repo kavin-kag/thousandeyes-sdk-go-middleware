@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -24,6 +25,28 @@ func unreachableServer(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+// readStart reports when Read begins, then reads the wrapped body.
+// Tests wait on started before they cancel, so they do not guess with Sleep.
+type readStart struct {
+	io.ReadCloser
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *readStart) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.ReadCloser.Read(p)
+}
+
+func waitForRead(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("buffering did not start")
+	}
 }
 
 func doInBackground(httpClient *http.Client, req *http.Request) <-chan error {
@@ -42,13 +65,15 @@ func TestDirectDoReturnsWhenCancelDoesNotUnblockBodyRead(t *testing.T) {
 	server := unreachableServer(t)
 	body := &stuckBody{unblock: make(chan struct{})}
 	t.Cleanup(func() { close(body.unblock) })
+	started := make(chan struct{})
+	reqBody := &readStart{ReadCloser: body, started: started}
 	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/stuck", body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/stuck", reqBody)
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := doInBackground(NewRetryAPIClient(server.Client()), req)
-	time.Sleep(50 * time.Millisecond)
+	waitForRead(t, started)
 	cancel()
 	select {
 	case err = <-done:
@@ -67,14 +92,15 @@ func TestDirectDoClosesCanceledBodyOnce(t *testing.T) {
 	server := unreachableServer(t)
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
-	body := &countingCloser{ReadCloser: pr}
+	started := make(chan struct{})
+	body := &countingCloser{ReadCloser: &readStart{ReadCloser: pr, started: started}}
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := doInBackground(NewRetryAPIClient(server.Client()), req)
-	time.Sleep(50 * time.Millisecond)
+	waitForRead(t, started)
 	cancel()
 	select {
 	case err = <-done:
@@ -209,11 +235,17 @@ func waitForGoroutines(t *testing.T, limit int) {
 }
 
 func TestDirectDoCancelLeavesNoGoroutinesBehind(t *testing.T) {
-	server := unreachableServer(t)
+	var reject atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if reject.Load() {
+			t.Error("request arrived after buffering started and the context was canceled")
+		}
+	}))
+	t.Cleanup(server.Close)
 	httpClient := NewRetryAPIClient(server.Client())
 	baseline := runtime.NumGoroutine()
 
-	cancelWhileBuffering := func(body io.ReadCloser) {
+	cancelWhileBuffering := func(started <-chan struct{}, body io.ReadCloser) {
 		t.Helper()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -222,13 +254,15 @@ func TestDirectDoCancelLeavesNoGoroutinesBehind(t *testing.T) {
 			t.Fatal(err)
 		}
 		done := doInBackground(httpClient, req)
-		time.Sleep(10 * time.Millisecond)
+		waitForRead(t, started)
+		reject.Store(true)
 		cancel()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("Do stayed blocked after cancel")
 		}
+		reject.Store(false)
 	}
 
 	// Closing a pipe unblocks its pending Read, so each buffering goroutine
@@ -236,7 +270,8 @@ func TestDirectDoCancelLeavesNoGoroutinesBehind(t *testing.T) {
 	const calls = 20
 	for i := 0; i < calls; i++ {
 		reader, _ := io.Pipe()
-		cancelWhileBuffering(reader)
+		started := make(chan struct{})
+		cancelWhileBuffering(started, &readStart{ReadCloser: reader, started: started})
 	}
 	waitForGoroutines(t, baseline)
 
@@ -245,7 +280,8 @@ func TestDirectDoCancelLeavesNoGoroutinesBehind(t *testing.T) {
 	stuck := make([]*stuckBody, calls)
 	for i := range stuck {
 		stuck[i] = &stuckBody{unblock: make(chan struct{})}
-		cancelWhileBuffering(stuck[i])
+		started := make(chan struct{})
+		cancelWhileBuffering(started, &readStart{ReadCloser: stuck[i], started: started})
 	}
 	for _, body := range stuck {
 		close(body.unblock)

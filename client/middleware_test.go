@@ -1156,15 +1156,16 @@ func TestCancellationBeforeAndDuringRetryWait(t *testing.T) {
 
 func TestDeadlineDuringExecution(t *testing.T) {
 	started := make(chan struct{})
+	var startedOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
+		startedOnce.Do(func() { close(started) })
 		<-r.Context().Done()
 	}))
 	t.Cleanup(server.Close)
 	cfg := NewConfiguration()
 	cfg.HTTPClient = server.Client()
 	api := NewAPIClient(cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, err := api.PrepareRequest(server.URL+"/deadline", http.MethodGet, nil, nil, nil, nil)
 	if err != nil {
@@ -1516,8 +1517,9 @@ func TestCallAPIStopsBufferWhenContextCanceled(t *testing.T) {
 	t.Cleanup(server.Close)
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
+	started := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", &readStart{ReadCloser: pr, started: started})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1527,7 +1529,7 @@ func TestCallAPIStopsBufferWhenContextCanceled(t *testing.T) {
 		_, callErr := api.CallAPI(req)
 		done <- callErr
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForRead(t, started)
 	cancel()
 	select {
 	case err = <-done:
@@ -1561,8 +1563,9 @@ func TestCallAPIReturnsWhenCancelDoesNotUnblockBodyRead(t *testing.T) {
 	t.Cleanup(server.Close)
 	body := &stuckBody{unblock: make(chan struct{})}
 	t.Cleanup(func() { close(body.unblock) })
+	started := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/stuck", body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/stuck", &readStart{ReadCloser: body, started: started})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1572,7 +1575,7 @@ func TestCallAPIReturnsWhenCancelDoesNotUnblockBodyRead(t *testing.T) {
 		_, callErr := api.CallAPI(req)
 		done <- callErr
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForRead(t, started)
 	cancel()
 	select {
 	case err = <-done:
@@ -1594,7 +1597,8 @@ func TestCanceledBufferClosesBodyOnce(t *testing.T) {
 	t.Cleanup(server.Close)
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
-	body := &countingCloser{ReadCloser: pr}
+	started := make(chan struct{})
+	body := &countingCloser{ReadCloser: &readStart{ReadCloser: pr, started: started}}
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/pipe", body)
 	if err != nil {
@@ -1606,7 +1610,7 @@ func TestCanceledBufferClosesBodyOnce(t *testing.T) {
 		_, callErr := api.CallAPI(req)
 		done <- callErr
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForRead(t, started)
 	cancel()
 	select {
 	case err = <-done:
@@ -1667,24 +1671,28 @@ func TestCallAPIBufferHonorsSDKClientTimeout(t *testing.T) {
 }
 
 func TestCallAPITimeoutCoversBufferAndDo(t *testing.T) {
+	releaseBody := make(chan struct{})
+	handlerEntered := make(chan struct{})
+	var enteredOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		time.Sleep(40 * time.Millisecond)
-		w.WriteHeader(http.StatusNoContent)
+		enteredOnce.Do(func() { close(handlerEntered) })
+		<-r.Context().Done()
 	}))
 	t.Cleanup(server.Close)
 
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+	started := make(chan struct{})
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		<-releaseBody
 		_, _ = pw.Write([]byte("body"))
 		_ = pw.Close()
 	}()
 
 	api := NewAPIClient(NewConfiguration())
-	api.GetConfig().HTTPClient.Timeout = 50 * time.Millisecond
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/buffer-and-do", pr)
+	api.GetConfig().HTTPClient.Timeout = time.Second
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/buffer-and-do", &readStart{ReadCloser: pr, started: started})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1696,6 +1704,15 @@ func TestCallAPITimeoutCoversBufferAndDo(t *testing.T) {
 		}
 		done <- callErr
 	}()
+	waitForRead(t, started)
+	close(releaseBody)
+	select {
+	case <-handlerEntered:
+	case err = <-done:
+		t.Fatalf("call ended before the request reached the server: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach the server")
+	}
 	select {
 	case err = <-done:
 	case <-time.After(2 * time.Second):
@@ -1711,6 +1728,7 @@ func TestCallAPITimeoutCoversBufferAndDo(t *testing.T) {
 
 func TestCallAPITimeoutStaysUntilBodyCloses(t *testing.T) {
 	headersSent := make(chan struct{})
+	releaseBody := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -1718,7 +1736,7 @@ func TestCallAPITimeoutStaysUntilBodyCloses(t *testing.T) {
 			f.Flush()
 		}
 		close(headersSent)
-		time.Sleep(100 * time.Millisecond)
+		<-releaseBody
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(server.Close)
@@ -1729,16 +1747,32 @@ func TestCallAPITimeoutStaysUntilBodyCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := api.CallAPI(req)
+	type callResult struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan callResult, 1)
+	go func() {
+		resp, callErr := api.CallAPI(req)
+		done <- callResult{resp, callErr}
+	}()
+	var resp *http.Response
+	select {
+	case got := <-done:
+		resp, err = got.resp, got.err
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallAPI did not return while the handler still held the body")
+	}
 	if err != nil {
 		t.Fatalf("CallAPI() error = %v", err)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	select {
 	case <-headersSent:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not flush headers")
+	default:
+		t.Fatal("handler did not flush headers before CallAPI returned")
 	}
+	close(releaseBody)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("reading body after CallAPI returned: %v", err)

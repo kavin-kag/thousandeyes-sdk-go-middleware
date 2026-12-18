@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -379,36 +380,55 @@ func TestPerCallAuthorizationReplacesConfiguredToken(t *testing.T) {
 }
 
 func TestPerCallContextDeadlineStopsRetryWait(t *testing.T) {
-	var hits int
+	var hits atomic.Int32
+	const callID = "deadline-stop"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Retry-After", "30")
+		if r.Header.Get("X-Call-Id") == callID {
+			hits.Add(1)
+		}
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	t.Cleanup(server.Close)
 	cfg := NewConfiguration()
 	cfg.HTTPClient = server.Client()
+	// The wait is an hour, so a second attempt cannot be a short backoff.
+	// The deadline is the only thing that can end the call.
+	cfg.Retry = &RetryConfig{
+		Backoff: func(time.Duration, time.Duration, int, *http.Response) time.Duration {
+			return time.Hour
+		},
+	}
 	api := NewAPIClient(cfg)
-	req, err := api.PrepareRequest(server.URL+"/roles", http.MethodGet, nil, nil, nil, nil)
+	// POST is not replayed by net/http. A GET can be sent twice inside one
+	// attempt when the connection drops, which would look like a second try.
+	req, err := api.PrepareRequest(server.URL+"/roles", http.MethodPost, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	req, err = ApplyCallOptions(req, CallOptions{}.WithContext(ctx), OperationMedia{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	_, err = api.CallAPI(req)
+	// Only requests from this call count. A stray HEAD from the machine
+	// must not look like a second attempt.
+	req.Header.Set("X-Call-Id", callID)
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := api.CallAPI(req)
+		done <- callErr
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("per-call deadline did not stop the hour-long retry wait")
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want deadline", err)
 	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatalf("call took %s, want the per-call deadline to stop the retry wait", time.Since(start))
-	}
-	if hits != 1 {
-		t.Fatalf("attempts = %d, want 1", hits)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
 	}
 }
 
