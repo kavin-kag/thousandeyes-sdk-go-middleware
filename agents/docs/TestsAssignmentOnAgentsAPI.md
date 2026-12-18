@@ -18,12 +18,6 @@ Assign tests to an agent
 
 Assign tests to a specific Agent. Existing assigned tests are not removed.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit tests* permission (`SETTINGS_TESTS_UPDATE`).
-
 **Important notes:**
 
   * The operation fails if the specified agent does not exist.
@@ -33,7 +27,6 @@ This operation requires the *Edit tests* permission (`SETTINGS_TESTS_UPDATE`).
   * Already assigned tests are ignored; other valid tests will be assigned.
 
   * This operation does not overwrite existing assignments.
-
 
 ### Example
 
@@ -100,6 +93,8 @@ Name | Type | Description  | Notes
 - **Content-Type**: application/json
 - **Accept**: application/hal+json, application/json, application/problem+json
 
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
+
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 
 
@@ -111,12 +106,6 @@ Overwrite tests assigned to an agent
 
 Replaces all tests assigned to a specific agent with the new set of test IDs provided.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit tests* permission (`SETTINGS_TESTS_UPDATE`).
-
 **Important notes:**
 
   * The operation fails if the specified agent does not exist.
@@ -126,7 +115,6 @@ This operation requires the *Edit tests* permission (`SETTINGS_TESTS_UPDATE`).
   * Already assigned tests that are also in the request are ignored.
 
   * Previously assigned tests not included in the request will be removed.
-
 
 ### Example
 
@@ -193,6 +181,8 @@ Name | Type | Description  | Notes
 - **Content-Type**: application/json
 - **Accept**: application/hal+json, application/json, application/problem+json
 
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
+
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 
 
@@ -204,18 +194,11 @@ Unassign tests from an agent
 
 Unassigns the specified tests from a specific agent.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit tests* permission (`SETTINGS_TESTS_UPDATE`).
-
 **Important notes:**
 
   * The operation fails if the specified agent does not exist.
 
   * If any test ID is invalid, the operation is canceled and no changes are made.
-
 
 ### Example
 
@@ -281,6 +264,8 @@ Name | Type | Description  | Notes
 
 - **Content-Type**: application/json
 - **Accept**: application/hal+json, application/json, application/problem+json
+
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 

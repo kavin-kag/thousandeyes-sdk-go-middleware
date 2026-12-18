@@ -11,6 +11,7 @@ package tags
 
 import (
 	"bytes"
+	"context"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/client"
 	internalerror "github.com/thousandeyes/thousandeyes-sdk-go/v5/internal/error"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/internal/request"
@@ -30,6 +31,7 @@ type ApiCreateTagRequest struct {
 	ApiService *TagsAPIService
 	aid *string
 	tagInfo *TagInfo
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -48,12 +50,57 @@ func (r ApiCreateTagRequest) Execute() (*Tag, *http.Response, error) {
 	return r.ApiService.CreateTagExecute(r)
 }
 
+// ExecuteContext runs CreateTag with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiCreateTagRequest) ExecuteContext(ctx context.Context) (*Tag, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiCreateTagRequest) Options(opts client.CallOptions) ApiCreateTagRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiCreateTagRequest) WithContext(ctx context.Context) ApiCreateTagRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiCreateTagRequest) WithHeader(name, value string) ApiCreateTagRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiCreateTagRequest) WithHeaderValues(name string, values ...string) ApiCreateTagRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiCreateTagRequest) WithBearerToken(token string) ApiCreateTagRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiCreateTagRequest) WithContentType(contentType string) ApiCreateTagRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiCreateTagRequest) WithAccept(accept string) ApiCreateTagRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 CreateTag Create tag
 
 Creates a new tag. Creating a dynamic endpoint-agent tag (`objectType: endpoint-agent`, `type: dynamic`) requires all Endpoint Agent PII view permissions. Requests missing any of these permissions return `403`.
-
- If a tag with the same key, value, and object type already exists in the account group, the request returns `409 Conflict`. The `errors` array includes one entry for each distinct matching tag ID, with `field` set to `tagId` and the ID returned in `message`.
  
  For more information, see [Endpoint Agent permissions](https://docs.thousandeyes.com/product-documentation/global-vantage-points/endpoint-agents#endpoint-agent-permissions).
 
@@ -103,6 +150,9 @@ func (a *TagsAPIService) CreateTagExecute(r ApiCreateTagRequest) (*Tag, *http.Re
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	// body params
 	localVarPostBody = r.tagInfo
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
@@ -110,6 +160,13 @@ func (a *TagsAPIService) CreateTagExecute(r ApiCreateTagRequest) (*Tag, *http.Re
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -133,10 +190,6 @@ func (a *TagsAPIService) CreateTagExecute(r ApiCreateTagRequest) (*Tag, *http.Re
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v Error
-			return localVarReturnValue, localVarHTTPResponse, internalerror.DecodeError(a.Client.Decode, &v, localVarBody, localVarHTTPResponse)
-		}
-		if localVarHTTPResponse.StatusCode == 409 {
-			var v ValidationError
 			return localVarReturnValue, localVarHTTPResponse, internalerror.DecodeError(a.Client.Decode, &v, localVarBody, localVarHTTPResponse)
 		}
 		if localVarHTTPResponse.StatusCode == 500 {
@@ -163,6 +216,7 @@ type ApiCreateTagsRequest struct {
 	ApiService *TagsAPIService
 	aid *string
 	bulkTagResponse *BulkTagResponse
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -181,11 +235,57 @@ func (r ApiCreateTagsRequest) Execute() (*BulkTagResponse, *http.Response, error
 	return r.ApiService.CreateTagsExecute(r)
 }
 
+// ExecuteContext runs CreateTags with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiCreateTagsRequest) ExecuteContext(ctx context.Context) (*BulkTagResponse, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiCreateTagsRequest) Options(opts client.CallOptions) ApiCreateTagsRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiCreateTagsRequest) WithContext(ctx context.Context) ApiCreateTagsRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiCreateTagsRequest) WithHeader(name, value string) ApiCreateTagsRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiCreateTagsRequest) WithHeaderValues(name string, values ...string) ApiCreateTagsRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiCreateTagsRequest) WithBearerToken(token string) ApiCreateTagsRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiCreateTagsRequest) WithContentType(contentType string) ApiCreateTagsRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiCreateTagsRequest) WithAccept(accept string) ApiCreateTagsRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 CreateTags Create multiple tags
 
-Creates multiple tags. The `207` response lists successfully created tags in `tags` and failed items in `errors`.
-If a tag with the same key, value, and object type already exists in the account group, that item returns a `409` status. Its `errors` array includes one entry for each distinct matching tag ID, with `field` set to `tagId` and the ID returned in `message`. Other items continue to be processed.
+Creates multiple tags. Note the response includes a `statuses` array. This array provides status information for each tag object, indexed 1:1 with the `tags` array.
 Creating a dynamic endpoint-agent tag (`objectType: endpoint-agent`, `type: dynamic`) requires all Endpoint Agent PII view permissions. A tag that fails this permission check is reported as a per-item `403` in the `errors` array, while the top-level status remains `207`. If the caller does not have permission to create tags, the request returns a top-level `403`.
 For more information, see [Endpoint Agent permissions](https://docs.thousandeyes.com/product-documentation/global-vantage-points/endpoint-agents#endpoint-agent-permissions).
 
@@ -235,6 +335,9 @@ func (a *TagsAPIService) CreateTagsExecute(r ApiCreateTagsRequest) (*BulkTagResp
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	// body params
 	localVarPostBody = r.bulkTagResponse
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
@@ -242,6 +345,13 @@ func (a *TagsAPIService) CreateTagsExecute(r ApiCreateTagsRequest) (*BulkTagResp
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -291,6 +401,7 @@ type ApiDeleteTagRequest struct {
 	ApiService *TagsAPIService
 	id string
 	aid *string
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -301,6 +412,53 @@ func (r ApiDeleteTagRequest) Aid(aid string) ApiDeleteTagRequest {
 
 func (r ApiDeleteTagRequest) Execute() (*http.Response, error) {
 	return r.ApiService.DeleteTagExecute(r)
+}
+
+// ExecuteContext runs DeleteTag with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiDeleteTagRequest) ExecuteContext(ctx context.Context) (*http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiDeleteTagRequest) Options(opts client.CallOptions) ApiDeleteTagRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiDeleteTagRequest) WithContext(ctx context.Context) ApiDeleteTagRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiDeleteTagRequest) WithHeader(name, value string) ApiDeleteTagRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiDeleteTagRequest) WithHeaderValues(name string, values ...string) ApiDeleteTagRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiDeleteTagRequest) WithBearerToken(token string) ApiDeleteTagRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiDeleteTagRequest) WithContentType(contentType string) ApiDeleteTagRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiDeleteTagRequest) WithAccept(accept string) ApiDeleteTagRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
 }
 
 /*
@@ -354,11 +512,21 @@ func (a *TagsAPIService) DeleteTagExecute(r ApiDeleteTagRequest) (*http.Response
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarHTTPResponse, err
@@ -404,6 +572,7 @@ type ApiGetTagRequest struct {
 	id string
 	aid *string
 	expand *[]ExpandTagsOptions
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -420,6 +589,53 @@ func (r ApiGetTagRequest) Expand(expand []ExpandTagsOptions) ApiGetTagRequest {
 
 func (r ApiGetTagRequest) Execute() (*Tag, *http.Response, error) {
 	return r.ApiService.GetTagExecute(r)
+}
+
+// ExecuteContext runs GetTag with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiGetTagRequest) ExecuteContext(ctx context.Context) (*Tag, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiGetTagRequest) Options(opts client.CallOptions) ApiGetTagRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetTagRequest) WithContext(ctx context.Context) ApiGetTagRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetTagRequest) WithHeader(name, value string) ApiGetTagRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetTagRequest) WithHeaderValues(name string, values ...string) ApiGetTagRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetTagRequest) WithBearerToken(token string) ApiGetTagRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetTagRequest) WithContentType(contentType string) ApiGetTagRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetTagRequest) WithAccept(accept string) ApiGetTagRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
 }
 
 /*
@@ -486,11 +702,21 @@ func (a *TagsAPIService) GetTagExecute(r ApiGetTagRequest) (*Tag, *http.Response
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -544,6 +770,7 @@ type ApiGetTagsRequest struct {
 	ApiService *TagsAPIService
 	aid *string
 	expand *[]ExpandTagsOptions
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -560,6 +787,53 @@ func (r ApiGetTagsRequest) Expand(expand []ExpandTagsOptions) ApiGetTagsRequest 
 
 func (r ApiGetTagsRequest) Execute() (*Tags, *http.Response, error) {
 	return r.ApiService.GetTagsExecute(r)
+}
+
+// ExecuteContext runs GetTags with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiGetTagsRequest) ExecuteContext(ctx context.Context) (*Tags, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiGetTagsRequest) Options(opts client.CallOptions) ApiGetTagsRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetTagsRequest) WithContext(ctx context.Context) ApiGetTagsRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetTagsRequest) WithHeader(name, value string) ApiGetTagsRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetTagsRequest) WithHeaderValues(name string, values ...string) ApiGetTagsRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetTagsRequest) WithBearerToken(token string) ApiGetTagsRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetTagsRequest) WithContentType(contentType string) ApiGetTagsRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetTagsRequest) WithAccept(accept string) ApiGetTagsRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
 }
 
 /*
@@ -624,11 +898,21 @@ func (a *TagsAPIService) GetTagsExecute(r ApiGetTagsRequest) (*Tags, *http.Respo
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -683,6 +967,7 @@ type ApiUpdateTagRequest struct {
 	id string
 	aid *string
 	tagInfo *TagInfo
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -698,6 +983,53 @@ func (r ApiUpdateTagRequest) TagInfo(tagInfo TagInfo) ApiUpdateTagRequest {
 
 func (r ApiUpdateTagRequest) Execute() (*Tag, *http.Response, error) {
 	return r.ApiService.UpdateTagExecute(r)
+}
+
+// ExecuteContext runs UpdateTag with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiUpdateTagRequest) ExecuteContext(ctx context.Context) (*Tag, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiUpdateTagRequest) Options(opts client.CallOptions) ApiUpdateTagRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiUpdateTagRequest) WithContext(ctx context.Context) ApiUpdateTagRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiUpdateTagRequest) WithHeader(name, value string) ApiUpdateTagRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiUpdateTagRequest) WithHeaderValues(name string, values ...string) ApiUpdateTagRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiUpdateTagRequest) WithBearerToken(token string) ApiUpdateTagRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiUpdateTagRequest) WithContentType(contentType string) ApiUpdateTagRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiUpdateTagRequest) WithAccept(accept string) ApiUpdateTagRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
 }
 
 /*
@@ -754,6 +1086,9 @@ func (a *TagsAPIService) UpdateTagExecute(r ApiUpdateTagRequest) (*Tag, *http.Re
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	// body params
 	localVarPostBody = r.tagInfo
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
@@ -761,6 +1096,13 @@ func (a *TagsAPIService) UpdateTagExecute(r ApiUpdateTagRequest) (*Tag, *http.Re
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err

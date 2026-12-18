@@ -18,12 +18,6 @@ Retrieves a paginated list of BGP updates for prefixes tracked by the account gr
 When the `prefixes` filter is omitted, updates are returned for all prefixes currently tracked by the account group.
 Use the returned pagination links to request subsequent pages.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation doesn't require any additional permissions.
-
 
 ### Example
 
@@ -108,6 +102,8 @@ Name | Type | Description  | Notes
 
 - **Content-Type**: Not defined
 - **Accept**: application/hal+json, application/json, application/problem+json
+
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 

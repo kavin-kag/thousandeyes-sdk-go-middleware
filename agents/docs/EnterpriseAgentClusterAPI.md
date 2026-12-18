@@ -17,11 +17,7 @@ Add member to Enterprise Agent cluster
 
 Assigns agents to an Enterprise Agent cluster. If the agent specified by `agentId` in the URL path is not already part of a cluster, this operation creates a new cluster with that agent as the base member.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit agents in account group* permission (`SETTINGS_AGENTS_UPDATE`).
+This operation requires the `Edit agents in account group` permission.
 
 A JSON request body is required for this operation, even when creating a cluster with a single agent. To create a cluster from a single standalone agent, pass an empty `agents` array in the request body:
 
@@ -133,6 +129,8 @@ Name | Type | Description  | Notes
 - **Content-Type**: application/json
 - **Accept**: application/hal+json, application/json, application/problem+json
 
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
+
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 
 
@@ -144,16 +142,7 @@ Remove member from Enterprise Agent cluster
 
 Converts a cluster with a single or multiple Enterprise Agent members back to a standalone Enterprise Agent(s). This operation can also be used to remove one or more members from an Enterprise Agent cluster. Removed members revert to being standalone Enterprise Agents. If all members are removed from the cluster, the Enterprise Agent Cluster is deleted.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires all of the following permissions:
-
-* *Edit agents in account group* (`SETTINGS_AGENTS_UPDATE`)
-* *Edit agent notifications* (`SETTINGS_AGENT_ALERT_RULES_UPDATE`)
-
-The response is a list of agents, containing both the Enterprise Agent Cluster (if it still exists), and the removed members, now as standalone Enterprise Agents. This operation is exclusive to Enterprise Agent clusters.
+The response is an list of agents, containing both the Enterprise Agent Cluster (if it still exists), and the removed members, now as standalone Enterprise Agents. This operation is exclusive to Enterprise Agent clusters and can be accessed only by users with the `Edit agents in account group` permission.
 
 On successful completion, the response contains the following information:
 
@@ -250,6 +239,8 @@ Name | Type | Description  | Notes
 
 - **Content-Type**: application/json
 - **Accept**: application/hal+json, application/json, application/problem+json
+
+Per-operation overrides: `Options`, `WithContext`, `WithHeader`, `WithHeaderValues`, `WithBearerToken`, `WithContentType`, and `WithAccept`. These methods customize one call through `client.CallOptions` without changing shared client configuration.
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints)[[Back to README]](../README.md)
 

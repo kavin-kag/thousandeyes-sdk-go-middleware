@@ -11,6 +11,7 @@ package agents
 
 import (
 	"bytes"
+	"context"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/client"
 	internalerror "github.com/thousandeyes/thousandeyes-sdk-go/v5/internal/error"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/internal/request"
@@ -29,6 +30,7 @@ type ApiDeleteAgentRequest struct {
 	ApiService *CloudAndEnterpriseAgentsAPIService
 	agentId string
 	aid *string
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -41,25 +43,62 @@ func (r ApiDeleteAgentRequest) Execute() (*http.Response, error) {
 	return r.ApiService.DeleteAgentExecute(r)
 }
 
+// ExecuteContext runs DeleteAgent with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiDeleteAgentRequest) ExecuteContext(ctx context.Context) (*http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiDeleteAgentRequest) Options(opts client.CallOptions) ApiDeleteAgentRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiDeleteAgentRequest) WithContext(ctx context.Context) ApiDeleteAgentRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiDeleteAgentRequest) WithHeader(name, value string) ApiDeleteAgentRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiDeleteAgentRequest) WithHeaderValues(name string, values ...string) ApiDeleteAgentRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiDeleteAgentRequest) WithBearerToken(token string) ApiDeleteAgentRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiDeleteAgentRequest) WithContentType(contentType string) ApiDeleteAgentRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiDeleteAgentRequest) WithAccept(accept string) ApiDeleteAgentRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 DeleteAgent Delete Enterprise Agent
 
 Deletes an Enterprise Agent.
 
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit agents in account group* permission (`SETTINGS_AGENTS_UPDATE`).
-
 Important notes related to agent removal:
-
 * If an agent is deleted, the modification date for tests using that agent at the time it was deleted will be changed.
-
 * If a deleted agent is the final remaining agent on a test, then the test will be disabled when the agent is removed.
-
 * If an agent is removed, it must be re-initialized to use the same machine again in different context. Virtual Appliances can be updated using the Reset State button in the Advanced tab of the agent management interface. Users running packaged versions of Linux will need to remove /var/lib/te-agent/\*.sqlite in order to reinitialize an agent.
-
 
  @param agentId Unique ID for the agent.
  @return ApiDeleteAgentRequest
@@ -107,11 +146,21 @@ func (a *CloudAndEnterpriseAgentsAPIService) DeleteAgentExecute(r ApiDeleteAgent
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarHTTPResponse, err
@@ -161,6 +210,7 @@ type ApiGetAgentRequest struct {
 	agentId string
 	aid *string
 	expand *[]AgentDetailsExpand
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -179,16 +229,57 @@ func (r ApiGetAgentRequest) Execute() (*AgentDetails, *http.Response, error) {
 	return r.ApiService.GetAgentExecute(r)
 }
 
+// ExecuteContext runs GetAgent with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiGetAgentRequest) ExecuteContext(ctx context.Context) (*AgentDetails, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiGetAgentRequest) Options(opts client.CallOptions) ApiGetAgentRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetAgentRequest) WithContext(ctx context.Context) ApiGetAgentRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetAgentRequest) WithHeader(name, value string) ApiGetAgentRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetAgentRequest) WithHeaderValues(name string, values ...string) ApiGetAgentRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetAgentRequest) WithBearerToken(token string) ApiGetAgentRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetAgentRequest) WithContentType(contentType string) ApiGetAgentRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetAgentRequest) WithAccept(accept string) ApiGetAgentRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 GetAgent Retrieve Cloud and Enterprise Agent
 
 Returns details for an agent, including assigned tests.
-
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *View agents in account group* permission (`SETTINGS_AGENTS_READ`).
 
 For Enterprise Agents, this operation returns additional details, including utilization data, assigned accounts, a list of account groups the agent is assigned to, and utilization details.
 
@@ -244,11 +335,21 @@ func (a *CloudAndEnterpriseAgentsAPIService) GetAgentExecute(r ApiGetAgentReques
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -309,6 +410,7 @@ type ApiGetAgentsRequest struct {
 	agentTypes *[]CloudEnterpriseAgentType
 	labels *[]string
 	tagKeys *[]string
+	options client.CallOptions
 }
 
 // A unique identifier associated with your account group. You can retrieve your &#x60;AccountGroupId&#x60; from the &#x60;/account-groups&#x60; endpoint. Note that you must be assigned to the target account group. Specifying this parameter without being assigned to the target account group will result in an error response.
@@ -345,16 +447,57 @@ func (r ApiGetAgentsRequest) Execute() (*CloudEnterpriseAgents, *http.Response, 
 	return r.ApiService.GetAgentsExecute(r)
 }
 
+// ExecuteContext runs GetAgents with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiGetAgentsRequest) ExecuteContext(ctx context.Context) (*CloudEnterpriseAgents, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiGetAgentsRequest) Options(opts client.CallOptions) ApiGetAgentsRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiGetAgentsRequest) WithContext(ctx context.Context) ApiGetAgentsRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiGetAgentsRequest) WithHeader(name, value string) ApiGetAgentsRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiGetAgentsRequest) WithHeaderValues(name string, values ...string) ApiGetAgentsRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiGetAgentsRequest) WithBearerToken(token string) ApiGetAgentsRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiGetAgentsRequest) WithContentType(contentType string) ApiGetAgentsRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiGetAgentsRequest) WithAccept(accept string) ApiGetAgentsRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 GetAgents List Cloud and Enterprise Agents
 
 List the Cloud and Enterprise Agents available to your account in ThousandEyes.
-
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *View agents in account group* permission (`SETTINGS_AGENTS_READ`).
 
 If an agent is an Enterprise Agent, this operation returns the agent’s public and private IP addresses, as well as the public network where the agent is located.
 
@@ -417,11 +560,21 @@ func (a *CloudAndEnterpriseAgentsAPIService) GetAgentsExecute(r ApiGetAgentsRequ
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
 	if err != nil {
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
@@ -481,6 +634,7 @@ type ApiUpdateAgentRequest struct {
 	agentRequest *AgentRequest
 	aid *string
 	expand *[]AgentDetailsExpand
+	options client.CallOptions
 }
 
 func (r ApiUpdateAgentRequest) AgentRequest(agentRequest AgentRequest) ApiUpdateAgentRequest {
@@ -504,44 +658,72 @@ func (r ApiUpdateAgentRequest) Execute() (*AgentDetails, *http.Response, error) 
 	return r.ApiService.UpdateAgentExecute(r)
 }
 
+// ExecuteContext runs UpdateAgent with ctx. The context covers the attempt, retries, and retry waits.
+func (r ApiUpdateAgentRequest) ExecuteContext(ctx context.Context) (*AgentDetails, *http.Response, error) {
+	return r.WithContext(ctx).Execute()
+}
+
+// Options sets per-call options without changing shared configuration.
+func (r ApiUpdateAgentRequest) Options(opts client.CallOptions) ApiUpdateAgentRequest {
+	r.options = opts
+	return r
+}
+
+// WithContext sets a per-call context without changing shared configuration.
+func (r ApiUpdateAgentRequest) WithContext(ctx context.Context) ApiUpdateAgentRequest {
+	r.options = r.options.WithContext(ctx)
+	return r
+}
+
+// WithHeader replaces one request header for this call. Names are case-insensitive.
+func (r ApiUpdateAgentRequest) WithHeader(name, value string) ApiUpdateAgentRequest {
+	r.options = r.options.WithHeader(name, value)
+	return r
+}
+
+// WithHeaderValues replaces every value of name for this call.
+func (r ApiUpdateAgentRequest) WithHeaderValues(name string, values ...string) ApiUpdateAgentRequest {
+	r.options = r.options.WithHeaderValues(name, values...)
+	return r
+}
+
+// WithBearerToken overrides the bearer token for this call only.
+func (r ApiUpdateAgentRequest) WithBearerToken(token string) ApiUpdateAgentRequest {
+	r.options = r.options.WithBearerToken(token)
+	return r
+}
+
+// WithContentType overrides Content-Type when it is compatible with this operation.
+func (r ApiUpdateAgentRequest) WithContentType(contentType string) ApiUpdateAgentRequest {
+	r.options = r.options.WithContentType(contentType)
+	return r
+}
+
+// WithAccept overrides Accept when every listed type is compatible with this operation.
+func (r ApiUpdateAgentRequest) WithAccept(accept string) ApiUpdateAgentRequest {
+	r.options = r.options.WithAccept(accept)
+	return r
+}
+
 /*
 UpdateAgent Update Enterprise Agent
 
-Updates details for an Enterprise Agent. This operation can only be used for Enterprise Agents.
-
-**Required permissions**
-
-For access requirements that apply to all API operations, see [API access and permissions](https://developer.cisco.com/docs/thousandeyes/v7/authentication/#api-access-and-permissions).
-
-This operation requires the *Edit agents in account group* permission (`SETTINGS_AGENTS_UPDATE`).
+Updates details for an Enterprise Agent. This operation can only be used for Enterprise Agents, and only for users in a role that permits modification of Enterprise Agents.
 
 Important notes related to agent modification on tests:
-
 * if an agent is removed from a test, the modification date for tests using that agent at the time it was removed will be changed.
-
 * If an agent is removed from an entire account group, then all tests using this agent in the removed account group will be updated to reflect the removed agent.
-
 * If a removed agent is the final remaining agent on a test, then the test will be disabled when the agent is removed.
 
-
 Users can update the following fields:
-
 * `agentName`: String representation of an agent. No two agents can have the same display name.
-
 * `enabled`: Boolean representation of agent state.
-
 * `accountGroups`: An array of account group ids. See `v7/account-groups` to pull a list of account IDs.
-
 * `tests`: An array of test Is. See `v7/tests` to retrieve a list tests available in the current account context.
-
 * `ipv6Policy`: Enum representation of the IP version policy.
-
 * `keepBrowserCache`: Boolean representation of the Keep browser cache state.
-
 * `targetForTests`: String representation of the target IP address or domain name. This represents the test destination when agent is acting as a test target in an agent-to-agent test.
-
 * `localResolutionPrefixes`: This array of strings represents the public IP ranges where the Enterprise Agent performs rDNS (Reverse DNS) lookups. The range should be in CIDR notation, such as `10.1.1.0/24`. Please note that a maximum of 5 prefixes is allowed. This only applies to Enterprise Agents and Enterprise Agent clusters.
-
 
  @param agentId Unique ID for the agent.
  @return ApiUpdateAgentRequest
@@ -597,6 +779,9 @@ func (a *CloudAndEnterpriseAgentsAPIService) UpdateAgentExecute(r ApiUpdateAgent
 	if localVarHTTPHeaderAccept != "" {
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
+	if contentType := r.options.Header().Get("Content-Type"); contentType != "" {
+		localVarHeaderParams["Content-Type"] = contentType
+	}
 	// body params
 	localVarPostBody = r.agentRequest
 	req, err := a.Client.PrepareRequest(localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams)
@@ -604,6 +789,13 @@ func (a *CloudAndEnterpriseAgentsAPIService) UpdateAgentExecute(r ApiUpdateAgent
 		return localVarReturnValue, nil, err
 	}
 
+	req, err = client.ApplyCallOptions(req, r.options, client.OperationMedia{
+		ContentTypes: localVarHTTPContentTypes,
+		Accepts:      localVarHTTPHeaderAccepts,
+	})
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
 	localVarHTTPResponse, err := a.Client.CallAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
 		return localVarReturnValue, localVarHTTPResponse, err
