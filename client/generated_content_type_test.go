@@ -5,12 +5,110 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/client"
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/usage"
 )
+
+// mediaTypeServer records the media-type headers of the last request.
+type mediaTypeServer struct {
+	*httptest.Server
+	mu          sync.Mutex
+	contentType string
+	accept      string
+}
+
+func newMediaTypeServer(t *testing.T) *mediaTypeServer {
+	t.Helper()
+	server := &mediaTypeServer{}
+	server.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server.mu.Lock()
+		server.contentType = r.Header.Get("Content-Type")
+		server.accept = r.Header.Get("Accept")
+		server.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = io.WriteString(w, `{"organizations":[]}`)
+			return
+		}
+		_, _ = io.WriteString(w, enterpriseAgentsPage("", "1", "page-1"))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (s *mediaTypeServer) sent() (contentType, accept string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.contentType, s.accept
+}
+
+func (s *mediaTypeServer) apiClient() *client.APIClient {
+	cfg := client.NewConfiguration().
+		WithServerUrl(s.URL).
+		WithAuthToken("test-token").
+		WithRetry(client.RetryConfig{Disabled: true})
+	cfg.HTTPClient = s.Client()
+	return client.NewAPIClient(cfg)
+}
+
+func TestGeneratedDefaultsWithoutOverrides(t *testing.T) {
+	server := newMediaTypeServer(t)
+	api := server.apiClient()
+
+	quotas := (*usage.QuotasAPIService)(&api.Common)
+	if _, _, err := quotas.AssignOrganizationsQuotas().
+		QuotasAssignRequest(*usage.NewQuotasAssignRequest()).
+		Execute(); err != nil {
+		t.Fatalf("POST Execute() error = %v", err)
+	}
+	if contentType, accept := server.sent(); contentType != "application/json" || accept != defaultAccept {
+		t.Fatalf("POST sent Content-Type %q and Accept %q, want application/json and %q", contentType, accept, defaultAccept)
+	}
+
+	usageAPI := (*usage.UsageAPIService)(&api.Common)
+	if _, _, err := usageAPI.GetEnterpriseAgentsUnitsUsage().Execute(); err != nil {
+		t.Fatalf("GET Execute() error = %v", err)
+	}
+	if contentType, accept := server.sent(); contentType != "" || accept != defaultAccept {
+		t.Fatalf("GET sent Content-Type %q and Accept %q, want no Content-Type and %q", contentType, accept, defaultAccept)
+	}
+}
+
+func TestGeneratedCompatibleAcceptLists(t *testing.T) {
+	server := newMediaTypeServer(t)
+	usageAPI := (*usage.UsageAPIService)(&server.apiClient().Common)
+
+	tests := []struct {
+		name string
+		opts client.CallOptions
+		want string
+	}{
+		{
+			name: "dedicated option",
+			opts: client.CallOptions{}.WithAccept("application/hal+json, application/json;q=0.9"),
+			want: "application/hal+json, application/json;q=0.9",
+		},
+		{
+			name: "general header",
+			opts: client.CallOptions{}.WithHeader("accept", "application/problem+json;q=0.1, application/json; charset=utf-8"),
+			want: "application/problem+json;q=0.1, application/json; charset=utf-8",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, _, err := usageAPI.GetEnterpriseAgentsUnitsUsage().Options(test.opts).Execute(); err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+			if _, accept := server.sent(); accept != test.want {
+				t.Fatalf("Accept = %q, want %q", accept, test.want)
+			}
+		})
+	}
+}
 
 func TestGeneratedContentTypeOverrides(t *testing.T) {
 	const compatible = "application/json; charset=utf-8"
