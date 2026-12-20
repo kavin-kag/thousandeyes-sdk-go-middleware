@@ -45,9 +45,17 @@ type APIClient struct {
 	retryLayerMu        sync.Mutex
 	retryLayerTransport *sdkTransport
 	retryLayer          http.RoundTripper
-	mu                  sync.Mutex
-	middleware          []Middleware
-	Common              Service // Reuse a single struct instead of allocating one for each service on the heap.
+	// hooks is a pointer so APIClient stays comparable. A slice is not
+	// comparable, and callers on main compare APIClient values with ==.
+	hooks  *clientHooks
+	Common Service // Reuse a single struct instead of allocating one for each service on the heap.
+}
+
+// clientHooks holds this client's middleware. The slice stays off APIClient
+// so the client value can still be compared with ==.
+type clientHooks struct {
+	mu   sync.Mutex
+	list []Middleware
 }
 
 type Service struct {
@@ -87,7 +95,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 		cfg.HTTPClient = newSDKHTTPClient(cfg.HTTPClient, c.retry)
 	}
 	c.httpClient = cfg.HTTPClient
-	c.middleware = cfg.middlewareSnapshot()
+	c.hooks = &clientHooks{list: cfg.middlewareSnapshot()}
 	c.Common.Client = c
 
 	return c

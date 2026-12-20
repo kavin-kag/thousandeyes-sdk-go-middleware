@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thousandeyes/thousandeyes-sdk-go/v5/client"
+	"github.com/thousandeyes/thousandeyes-sdk-go/v5/usage"
 )
 
 func TestConfigurationUnkeyedLiteral(t *testing.T) {
@@ -84,5 +85,20 @@ func TestConfigurationCopyAfterUse(t *testing.T) {
 	send(original)
 	if got := hits.Load(); got != 3 {
 		t.Fatalf("the original client stopped running its hook: hits = %d, want 3", got)
+	}
+}
+
+func TestClientAndGeneratedRequestStayComparable(t *testing.T) {
+	var left, right client.APIClient
+	if left != right {
+		t.Fatal("zero APIClient values should compare equal")
+	}
+	opts := client.CallOptions{}.WithHeader("X-Request-ID", "one")
+	if opts != opts {
+		t.Fatal("a CallOptions value should compare equal to itself")
+	}
+	var reqLeft, reqRight usage.ApiGetEnterpriseAgentsUnitsUsageRequest
+	if reqLeft != reqRight {
+		t.Fatal("zero generated request values should compare equal")
 	}
 }

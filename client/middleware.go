@@ -118,16 +118,22 @@ func (m MiddlewareFuncs) Response(req *http.Request, resp *http.Response, err er
 // are safe: each attempt copies the hook list before running it, and the lock
 // is not held while hooks run.
 func (c *APIClient) Use(middleware ...Middleware) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.middleware = append(c.middleware, middleware...)
+	if c == nil || c.hooks == nil || len(middleware) == 0 {
+		return
+	}
+	c.hooks.mu.Lock()
+	defer c.hooks.mu.Unlock()
+	c.hooks.list = append(c.hooks.list, middleware...)
 }
 
 func (c *APIClient) middlewareSnapshot() []Middleware {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([]Middleware, 0, len(c.middleware))
-	for _, hook := range c.middleware {
+	if c == nil || c.hooks == nil {
+		return nil
+	}
+	c.hooks.mu.Lock()
+	defer c.hooks.mu.Unlock()
+	out := make([]Middleware, 0, len(c.hooks.list))
+	for _, hook := range c.hooks.list {
 		if hook != nil {
 			out = append(out, hook)
 		}

@@ -29,13 +29,27 @@ type OperationMedia struct {
 	Accepts      []string
 }
 
+// headerSet holds the header map behind a pointer. A map is not comparable,
+// and generated request structs store CallOptions by value. Callers on main
+// compare those structs with ==, so the map must not be a field of CallOptions.
+type headerSet struct {
+	h http.Header
+}
+
 // CallOptions holds per-call overrides. The zero value changes nothing.
 // Methods return a new value and do not mutate the receiver or any shared
 // Configuration. Header maps are cloned on write so copies stay independent.
 type CallOptions struct {
 	ctx     context.Context
-	headers http.Header
+	headers *headerSet
 	bearer  *string
+}
+
+func (o CallOptions) header() http.Header {
+	if o.headers == nil {
+		return nil
+	}
+	return o.headers.h
 }
 
 // WithContext sets the context for this call. A nil context clears the
@@ -54,10 +68,10 @@ func (o CallOptions) Context() context.Context {
 // Header returns a copy of per-call headers. Generated operations copy
 // Content-Type from this map into PrepareRequest before the body is encoded.
 func (o CallOptions) Header() http.Header {
-	if o.headers == nil {
+	if o.header() == nil {
 		return http.Header{}
 	}
-	return o.headers.Clone()
+	return o.header().Clone()
 }
 
 // WithHeader sets one header, replacing any per-call or generated values for
@@ -69,11 +83,12 @@ func (o CallOptions) WithHeader(name, value string) CallOptions {
 
 // WithHeaderValues replaces all values for name. Names are case-insensitive.
 func (o CallOptions) WithHeaderValues(name string, values ...string) CallOptions {
-	o.headers = cloneHeader(o.headers)
-	o.headers.Del(name)
+	cloned := cloneHeader(o.header())
+	cloned.Del(name)
 	for _, value := range values {
-		o.headers.Add(name, value)
+		cloned.Add(name, value)
 	}
+	o.headers = &headerSet{h: cloned}
 	return o
 }
 
@@ -122,9 +137,9 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 	// Collapse mixed-case names before authentication so Authorization cannot
 	// be stored twice and Del removes the header the caller set.
 	canonicalizeHeader(req.Header)
-	canonicalizeHeader(opts.headers)
+	canonicalizeHeader(opts.header())
 
-	perCallAuth := opts.headers.Values("Authorization")
+	perCallAuth := opts.header().Values("Authorization")
 	if opts.bearer != nil && len(perCallAuth) > 0 {
 		closeUnsentBody(req)
 		return nil, ErrAuthConflict
@@ -144,8 +159,8 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 		return nil, err
 	}
 
-	if opts.headers != nil {
-		for name, values := range opts.headers {
+	if opts.header() != nil {
+		for name, values := range opts.header() {
 			deleteHeader(req.Header, name)
 			if len(values) == 0 {
 				continue
@@ -167,7 +182,7 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 }
 
 func validateOverride(req *http.Request, opts CallOptions, name string, declared []string) error {
-	values := opts.headers.Values(name)
+	values := opts.header().Values(name)
 	if len(values) == 0 {
 		return nil
 	}
@@ -199,7 +214,7 @@ func validateOverride(req *http.Request, opts CallOptions, name string, declared
 }
 
 func validateAcceptOverride(opts CallOptions, declared []string) error {
-	values := opts.headers.Values("Accept")
+	values := opts.header().Values("Accept")
 	if len(values) == 0 {
 		return nil
 	}
