@@ -45,6 +45,11 @@ func (e *middlewareHalt) Unwrap() error {
 // A redirect inside one attempt does not call middleware again. The next SDK
 // retry calls the hooks again on a fresh request clone.
 //
+// Response receives the same *http.Request that Request received for that
+// attempt, so a hook can keep per-attempt state, such as a start time or a
+// trace span, keyed by that pointer. Response runs for every attempt whose
+// Request completed, so such state can always be released there.
+//
 // When Request returns an error, later request hooks are skipped, the transport
 // is not called, and the SDK does not retry. Response is then called in reverse
 // order only for hooks whose Request completed. The original Request error is
