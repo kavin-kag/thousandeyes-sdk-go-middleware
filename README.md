@@ -193,6 +193,55 @@ The pager rejects `_links.next` continuations with missing, empty, duplicate,
 or previously seen cursor values instead of silently looping or restarting
 pagination.
 
+### Per-call options
+
+Generated request builders take options for a single call. They change neither
+the configuration nor other calls, and calls that reuse a builder concurrently
+stay independent:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+
+roles, response, err := rolesAPI.GetRoles().
+	WithHeader("X-Request-ID", "req-123").
+	WithBearerToken(otherToken).
+	WithAccept("application/json").
+	ExecuteContext(ctx)
+```
+
+`client.CallOptions` has the same `With...` methods, so you can build the
+options once and pass them to a builder's `Options` method.
+
+- **Context.** `ExecuteContext(ctx)` and `WithContext(ctx)` set the context for
+  the whole call: every attempt, every SDK retry, and the waits between them.
+  Canceling the context or reaching its deadline stops the call. Without a
+  per-call context, the call uses `Configuration.Context`.
+- **Headers.** `WithHeader` and `WithHeaderValues` replace a header for this
+  call. Names are case-insensitive, and a per-call value replaces a generated
+  header of the same name.
+- **Authorization.** `WithBearerToken` replaces the configured token for this
+  call, and so does a per-call `Authorization` header. Setting both returns
+  `client.ErrAuthConflict`, and a per-call `Authorization` header with more than
+  one value returns `client.ErrMultipleAuthorization`. Neither request is sent.
+  A request never carries two `Authorization` headers.
+- **Content-Type and Accept.** `WithContentType` and `WithAccept`, or the same
+  headers set with `WithHeader`, are accepted only when the operation declares
+  the media type and the SDK can encode the request body or decode the response.
+  The SDK encodes and decodes JSON, including `application/hal+json` and
+  `application/problem+json`, as UTF-8. Parameters are allowed, such as
+  `application/json; charset=utf-8` and `q` values in an `Accept` list, but a
+  JSON charset other than UTF-8, such as `charset=utf-16`, is rejected. An
+  incompatible override returns an error before the request is sent. Without
+  overrides, a call sends the generated `Content-Type` and the generated
+  comma-separated `Accept` list.
+- **Middleware** runs after these options on every attempt and can still change
+  any header, including `Content-Type` and `Accept`. The SDK does not validate
+  those changes.
+- **Pagination.** `Paginated` and `All` apply the options to every page. The
+  context passed to `NextPage` or `All` replaces the builder's context for each
+  page.
+
 ### Middleware
 
 Middleware observes or changes each HTTP attempt the SDK sends, for example to
@@ -258,8 +307,7 @@ headers, applies the per-call options (context, headers, bearer token, and
 request middleware, sends one HTTP attempt, runs response middleware, and makes
 the retry decision. It decodes the response last. Middleware can change
 `Content-Type` or `Accept` after validation, and the SDK does not validate those
-changes again. Each API package README describes the per-call options under
-Per-operation request customization.
+changes again. See [Per-call options](#per-call-options).
 
 If a request hook returns an error, later request hooks are skipped, the SDK
 does not call the transport, and it does not retry. Response hooks then run in
@@ -325,6 +373,71 @@ keep the hooks they copied when they were created. Hooks run concurrently for
 concurrent calls, so they must be safe for concurrent use. Each attempt has its
 own request clone, so setting a header in a request hook does not affect another
 attempt or another call.
+
+#### Logging, metrics, and tracing
+
+`Response` receives the same `*http.Request` that `Request` received for that
+attempt, so a hook can key per-attempt state, such as a start time or a trace
+span, by that request. `Response` runs for every attempt whose `Request`
+completed, so the hook can always release that state there. The following hook
+logs and times every attempt and sends the correlation ID from the call's
+context:
+
+```go
+type correlationIDKey struct{}
+
+// attemptObserver logs and times every attempt and sends the caller's
+// correlation ID with it.
+type attemptObserver struct {
+	logger  *log.Logger
+	record  func(method string, status int, elapsed time.Duration)
+	started sync.Map // *http.Request -> time.Time
+}
+
+func (o *attemptObserver) Request(req *http.Request) error {
+	if id, ok := req.Context().Value(correlationIDKey{}).(string); ok {
+		req.Header.Set("X-Correlation-ID", id)
+	}
+	o.started.Store(req, time.Now())
+	return nil
+}
+
+func (o *attemptObserver) Response(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+	var elapsed time.Duration
+	if start, ok := o.started.LoadAndDelete(req); ok {
+		elapsed = time.Since(start.(time.Time))
+	}
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	// Never log req.Header: it contains the Authorization header.
+	o.logger.Printf("%s %s status=%d elapsed=%s err=%v", req.Method, req.URL.Path, status, elapsed, err)
+	o.record(req.Method, status, elapsed)
+	return resp, err
+}
+```
+
+Register it on the client, and put the correlation ID in the context of each
+call:
+
+```go
+apiClient := client.NewAPIClient(configuration)
+apiClient.Use(&attemptObserver{
+	logger: log.Default(),
+	record: func(method string, status int, elapsed time.Duration) {
+		// Send the measurement to your metrics system.
+	},
+})
+rolesAPI := (*administrative.RolesAPIService)(&apiClient.Common)
+
+ctx := context.WithValue(context.Background(), correlationIDKey{}, "req-123")
+roles, _, err := rolesAPI.GetRoles().ExecuteContext(ctx)
+```
+
+For distributed tracing, start a span in `Request`, inject its trace headers
+into `req.Header`, keep the span keyed by the request in the same way, and end
+it in `Response`.
 
 ### Errors and retries
 
@@ -499,7 +612,8 @@ error stops the redirect and returns that error. The SDK HTTP client does not
 follow a redirect your client already finished, including when retries are
 disabled. Following it again would run request hooks a second time and can put
 `Authorization` back after Go stripped it. The retry layer's own `CheckRedirect`
-also returns `http.ErrUseLastResponse`.
+also returns `http.ErrUseLastResponse`. Up to v5.0.0, the SDK followed such a
+redirect anyway; it now returns the redirect response your client stopped at.
 
 To drop `Authorization` whenever the host changes, including a change to a
 subdomain, set `CheckRedirect` on the client you pass to the SDK:
