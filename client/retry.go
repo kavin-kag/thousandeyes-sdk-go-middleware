@@ -149,7 +149,7 @@ func replayableCopy(request *http.Request) (*http.Request, error) {
 		return request, nil
 	}
 	buffered := request.WithContext(request.Context())
-	if err := ensureReplayable(buffered, request.Context()); err != nil {
+	if err := ensureReplayable(request.Context(), buffered); err != nil {
 		return nil, err
 	}
 	return buffered, nil
@@ -193,7 +193,7 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 			response, err = nil, urlErr.Err
 		}
 	}
-	response, err, stop := runResponseHooks(chain, attempt, response, err)
+	response, stop, err := runResponseHooks(chain, attempt, response, err)
 	if stop {
 		err = &middlewareHalt{err: err}
 	}

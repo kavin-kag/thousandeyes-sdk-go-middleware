@@ -216,7 +216,7 @@ func unwindRequestHooks(chain []Middleware, req *http.Request, reqErr error) err
 	return errors.Join(reqErr, secondary)
 }
 
-func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response, err error) (*http.Response, error, bool) {
+func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response, err error) (*http.Response, bool, error) {
 	// Unlike a request-hook failure, a new response error does not skip the
 	// remaining hooks. Registration order A, B, C still finishes C, B, A.
 	// An error introduced by any hook stays sticky. A later nil does not clear
@@ -250,9 +250,9 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 		} else if !sameError(err, introduced) && !errors.Is(err, introduced) {
 			err = errors.Join(introduced, err)
 		}
-		return resp, err, true
+		return resp, true, err
 	}
-	return resp, err, false
+	return resp, false, err
 }
 
 func ensureOnceBody(resp *http.Response) io.ReadCloser {
@@ -422,7 +422,7 @@ func (c *APIClient) logResponse(resp *http.Response) error {
 	return nil
 }
 
-func ensureReplayable(req *http.Request, ctx context.Context) error {
+func ensureReplayable(ctx context.Context, req *http.Request) error {
 	if skipBody(req.Body) {
 		return nil
 	}

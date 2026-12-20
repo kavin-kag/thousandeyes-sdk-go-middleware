@@ -2457,12 +2457,12 @@ func TestNilResponseAndNilBodyDoNotPanic(t *testing.T) {
 			return resp, err
 		},
 	}}
-	resp, err, stop := runResponseHooks(chain, nil, nil, nil)
+	resp, stop, err := runResponseHooks(chain, nil, nil, nil)
 	if resp != nil || err != nil || stop {
 		t.Fatalf("nil response = %v, %v, stop %v", resp, err, stop)
 	}
 	empty := &http.Response{Header: make(http.Header)}
-	resp, err, stop = runResponseHooks(chain, nil, empty, nil)
+	resp, stop, err = runResponseHooks(chain, nil, empty, nil)
 	if err != nil || stop || resp == nil || resp.Body != nil {
 		t.Fatalf("empty body = %v, %v, stop %v", resp, err, stop)
 	}

@@ -206,7 +206,7 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	var cancel context.CancelFunc
 	if c.needsReplayableBody(httpClient) {
 		bufCtx, bufCancel := replayBufferContext(request.Context(), replayBufferTimeout(httpClient))
-		err := ensureReplayable(request, bufCtx)
+		err := ensureReplayable(bufCtx, request)
 		// A Timeout on the SDK wrapper covers buffering, Do, and the
 		// response body. A Timeout only on the supplied inner client stays
 		// per-attempt, so that buffer deadline is not kept on the outgoing
