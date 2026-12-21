@@ -172,7 +172,7 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 	// Redirects stay inside client.Do and do not call this method again.
 	attempt, err := cloneAttempt(request)
 	if err != nil {
-		return nil, &middlewareHalt{err: err}
+		return nil, &middlewareHalt{err: err, unsent: true}
 	}
 
 	var chain []Middleware
@@ -180,7 +180,7 @@ func (c clientRoundTripper) RoundTrip(request *http.Request) (*http.Response, er
 		chain = api.middlewareSnapshot()
 	}
 	if hookErr := runRequestHooks(chain, attempt); hookErr != nil {
-		return nil, &middlewareHalt{err: hookErr}
+		return nil, &middlewareHalt{err: hookErr, unsent: true}
 	}
 
 	response, err := c.client.Do(attempt)
@@ -273,15 +273,31 @@ func newRetryableClient(httpClient *http.Client, retry *RetryConfig) *retryableh
 }
 
 // stopForMiddleware keeps a request-hook failure, or a response hook that
-// returns a new error, from being retried as a transport error.
+// returns a new error, from being retried as a transport error. An unsent
+// attempt keeps its *middlewareHalt so CallAPI can drop the retry summary.
 func stopForMiddleware(policy retryablehttp.CheckRetry) retryablehttp.CheckRetry {
 	return func(ctx context.Context, resp *http.Response, err error) (bool, error) {
 		var halt *middlewareHalt
 		if errors.As(err, &halt) {
+			if halt.unsent {
+				return false, halt
+			}
 			return false, halt.err
 		}
 		return policy(ctx, resp, err)
 	}
+}
+
+// withoutRetrySummary returns an unsent attempt's error as the *url.Error from
+// Do around the hook error, without the retry layer's "giving up after N
+// attempt(s)" text.
+func withoutRetrySummary(err error) error {
+	var urlErr *url.Error
+	var halt *middlewareHalt
+	if !errors.As(err, &urlErr) || !errors.As(urlErr.Err, &halt) || !halt.unsent {
+		return err
+	}
+	return &url.Error{Op: urlErr.Op, URL: urlErr.URL, Err: halt}
 }
 
 // stopWhenContextDone makes sure a custom policy never starts another attempt

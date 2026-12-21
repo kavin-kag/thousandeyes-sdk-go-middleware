@@ -10,8 +10,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httputil"
+	"reflect"
 	"sync"
-	"unsafe"
 )
 
 const (
@@ -23,10 +23,20 @@ const (
 // longer than the limit. The whole body stays readable.
 var ErrPeekLimitExceeded = errors.New("client: response body exceeds the peek limit")
 
+// ErrNilHookResponse is returned when a response hook that received a response
+// or an error returns a nil response and a nil error. The SDK does not retry
+// the call.
+var ErrNilHookResponse = errors.New("client: response hook returned a nil response and a nil error")
+
+// maxUnwrapDepth bounds the Unwrap chain followed when comparing bodies.
+const maxUnwrapDepth = 64
+
 // middlewareHalt stops the SDK retry layer. The wrapped error is the hook
-// error returned to the caller. Its text is the wrapped error's text.
+// error returned to the caller. Its text is the wrapped error's text. unsent
+// is set when the attempt failed before it reached the transport.
 type middlewareHalt struct {
-	err error
+	err    error
+	unsent bool
 }
 
 func (e *middlewareHalt) Error() string {
@@ -60,17 +70,22 @@ func (e *middlewareHalt) Unwrap() error {
 // order only for hooks whose Request completed. The original Request error is
 // preserved: errors.Is reports it even if an unwind hook also fails. A fallback
 // response returned during that unwind is discarded and its body is closed.
+// That attempt was not sent, so the error has no "giving up after N
+// attempt(s)" text. Through the SDK HTTP client it is a *url.Error around the
+// request-hook error.
 //
 // Response may replace the response and the error. Every response hook runs,
 // in reverse registration order, including when a hook returns a new error.
 // Each hook receives the response and error returned by the hook closer to
 // the transport. Return the error argument unchanged to keep the SDK retry
-// decision. Unchanged is identity of that error value, so a concrete type
-// that holds a slice, map, or function does not panic. If any hook
+// decision. Unchanged means the same error value; the comparison does not
+// panic on a concrete type that holds a slice, map, or function, and an
+// equal value of a comparable type counts as unchanged. If any hook
 // introduces an error, the SDK makes only one attempt, even when a later
 // hook returns nil. That introduced error is preserved. If a later hook
 // returns a different error, both are joined and errors.Is reports the
-// first introduced error.
+// first introduced error. A hook that receives a response or an error and
+// returns a nil response and a nil error introduces ErrNilHookResponse.
 //
 // A hook that drops a response (returns a nil *http.Response) leaves a body
 // the caller will not read; the SDK closes it. A hook that returns a new
@@ -277,6 +292,9 @@ func runResponseHooks(chain []Middleware, req *http.Request, resp *http.Response
 		previousBody := ensureOnceBody(resp)
 		inErr := err
 		nextResp, nextErr := chain[i].Response(req, resp, err)
+		if nextResp == nil && nextErr == nil && (previousResp != nil || inErr != nil) {
+			nextErr = ErrNilHookResponse
+		}
 		if nextErr != nil && !sameError(nextErr, inErr) && introduced == nil {
 			introduced = nextErr
 		}
@@ -345,45 +363,78 @@ func bodyDependsOn(body, original io.ReadCloser) bool {
 	if body == nil || original == nil {
 		return false
 	}
-	originals := map[[2]uintptr]struct{}{}
-	for current := original; current != nil; current = unwrapReadCloser(current) {
-		id := ifaceWords(unsafe.Pointer(&current))
-		if _, seen := originals[id]; seen {
-			break
-		}
-		originals[id] = struct{}{}
-	}
-	seen := map[[2]uintptr]struct{}{}
-	for current := body; current != nil; current = unwrapReadCloser(current) {
-		id := ifaceWords(unsafe.Pointer(&current))
-		if _, already := seen[id]; already {
-			return false
-		}
-		seen[id] = struct{}{}
-		if _, depends := originals[id]; depends {
-			return true
+	originals := unwrapChain(original)
+	for _, current := range unwrapChain(body) {
+		for _, candidate := range originals {
+			if sameReadCloser(current, candidate) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// ifaceWords identifies an interface value without using it as a map key or
-// comparing it with ==. Concrete types that hold a slice, map, or function
-// are not comparable and would panic.
-func ifaceWords(p unsafe.Pointer) [2]uintptr {
-	type eface struct {
-		typ, ptr unsafe.Pointer
+// unwrapChain returns body followed by the bodies it unwraps to. It stops at a
+// body it has already seen, or after maxUnwrapDepth bodies.
+func unwrapChain(body io.ReadCloser) []io.ReadCloser {
+	var chain []io.ReadCloser
+	for current := body; current != nil && len(chain) < maxUnwrapDepth; current = unwrapReadCloser(current) {
+		for _, seen := range chain {
+			if sameReadCloser(seen, current) {
+				return chain
+			}
+		}
+		chain = append(chain, current)
 	}
-	e := *(*eface)(p)
-	return [2]uintptr{uintptr(e.typ), uintptr(e.ptr)}
+	return chain
 }
 
+// sameError and sameReadCloser compare interface values without ==, which
+// panics when the concrete type holds a slice, map, or function.
 func sameError(a, b error) bool {
-	return ifaceWords(unsafe.Pointer(&a)) == ifaceWords(unsafe.Pointer(&b))
+	return sameValue(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
 func sameReadCloser(a, b io.ReadCloser) bool {
-	return ifaceWords(unsafe.Pointer(&a)) == ifaceWords(unsafe.Pointer(&b))
+	return sameValue(reflect.ValueOf(a), reflect.ValueOf(b))
+}
+
+// sameValue uses == semantics when they cannot panic. Slices, maps, and
+// functions are the same when they share storage or code. Structs, arrays,
+// and interfaces that hold them are compared element by element.
+func sameValue(a, b reflect.Value) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.Comparable() {
+		return a.Equal(b)
+	}
+	switch a.Kind() {
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len()
+	case reflect.Map, reflect.Func:
+		return a.Pointer() == b.Pointer()
+	case reflect.Interface:
+		return sameValue(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !sameValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := 0; i < a.Len(); i++ {
+			if !sameValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func skipBody(r io.ReadCloser) bool {

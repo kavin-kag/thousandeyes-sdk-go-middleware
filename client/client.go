@@ -241,6 +241,7 @@ func (c *APIClient) CallAPI(request *http.Request) (*http.Response, error) {
 	var err error
 	if isSDKClient(httpClient) {
 		resp, err = httpClient.Do(outgoing)
+		err = withoutRetrySummary(err)
 	} else {
 		resp, err = clientRoundTripper{client: httpClient}.RoundTrip(outgoing)
 	}

@@ -211,7 +211,10 @@ roles, response, err := rolesAPI.GetRoles().
 ```
 
 `client.CallOptions` has the same `With...` methods, so you can build the
-options once and pass them to a builder's `Options` method.
+options once and pass them to a builder's `Options` method. `Options` replaces
+every option set earlier on that builder, including `WithContext`, `WithHeader`,
+and `WithBearerToken`. Call the builder's `With...` methods after `Options` to
+add to it.
 
 - **Context.** `ExecuteContext(ctx)` and `WithContext(ctx)` set the context for
   the whole call: every attempt, every SDK retry, and the waits between them.
@@ -222,16 +225,22 @@ options once and pass them to a builder's `Options` method.
   header of the same name.
 - **Authorization.** `WithBearerToken` replaces the configured token for this
   call, and so does a per-call `Authorization` header. Setting both returns
-  `client.ErrAuthConflict`, and a per-call `Authorization` header with more than
-  one value returns `client.ErrMultipleAuthorization`. Neither request is sent.
-  A request never carries two `Authorization` headers.
+  `client.ErrAuthConflict`, a per-call `Authorization` header with more than
+  one value returns `client.ErrMultipleAuthorization`, and an empty or blank
+  bearer token or `Authorization` value returns `client.ErrEmptyAuthorization`.
+  None of these requests is sent. A request never carries two `Authorization`
+  headers.
 - **Content-Type and Accept.** `WithContentType` and `WithAccept`, or the same
   headers set with `WithHeader`, are accepted only when the operation declares
   the media type and the SDK can encode the request body or decode the response.
   The SDK encodes and decodes JSON, including `application/hal+json` and
   `application/problem+json`, as UTF-8. Parameters are allowed, such as
   `application/json; charset=utf-8` and `q` values in an `Accept` list, but a
-  JSON charset other than UTF-8, such as `charset=utf-16`, is rejected. An
+  JSON charset other than UTF-8, such as `charset=utf-16`, is rejected. Media
+  ranges such as `*/*` and `application/*` are rejected, even in a list such as
+  `application/json, */*;q=0.1`, because they allow types the SDK cannot
+  decode. An operation that declares no request media type, such as a `GET` or
+  `DELETE` without a body, rejects every `Content-Type` override. An
   incompatible override returns an error before the request is sent. Without
   overrides, a call sends the generated `Content-Type` and the generated
   comma-separated `Accept` list.
@@ -317,7 +326,9 @@ does not call the transport, and it does not retry. Response hooks then run in
 reverse order, only for hooks whose request hook completed. The call returns the
 request-hook error, and `errors.Is` still reports it if an unwind hook also
 fails; the errors are joined. A response returned during that unwind is
-discarded and the SDK closes its body.
+discarded and the SDK closes its body. That attempt was not sent, so the error
+has no `giving up after N attempt(s)` text: through the SDK HTTP client it is a
+`*url.Error` around the request-hook error.
 
 Return the error argument of a response hook unchanged to keep the normal retry
 decision. Any other non-nil error stops retries, the SDK makes one attempt, and
@@ -325,7 +336,9 @@ decision. Any other non-nil error stops retries, the SDK makes one attempt, and
 hooks: they all still run in reverse order, and each receives the response and
 error returned by the hook closer to the transport. The hook registered first
 runs last. If any hook introduced an error, the SDK keeps the first one even
-when a later hook returns nil.
+when a later hook returns nil. A hook that receives a response or an error and
+returns a nil response with a nil error introduces `client.ErrNilHookResponse`,
+so that call also stops after one attempt.
 
 A response hook can replace the response. If no hook introduces an error, the
 call returns the replacement, and the retry decision uses the response and error

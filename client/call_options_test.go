@@ -777,3 +777,83 @@ func TestAcceptCharsetPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyAuthorizationIsRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		opts CallOptions
+	}{
+		{name: "empty bearer token", opts: CallOptions{}.WithBearerToken("")},
+		{name: "blank bearer token", opts: CallOptions{}.WithBearerToken(" \t")},
+		{name: "empty Authorization header", opts: CallOptions{}.WithHeader("Authorization", "")},
+		{name: "blank lower-case Authorization header", opts: CallOptions{}.WithHeader("authorization", "  ")},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			body := &closeCounter{body: "unsent"}
+			req, err := http.NewRequest(http.MethodPost, "https://example.test/roles", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer configured-token")
+			_, err = ApplyCallOptions(req, test.opts, OperationMedia{})
+			if !errors.Is(err, ErrEmptyAuthorization) {
+				t.Fatalf("error = %v, want ErrEmptyAuthorization", err)
+			}
+			if got := body.closed.Load(); got != 1 {
+				t.Fatalf("body close count = %d, want 1", got)
+			}
+			if got := req.Header.Values("Authorization"); len(got) != 1 || got[0] != "Bearer configured-token" {
+				t.Fatalf("Authorization = %q, want the configured token unchanged", got)
+			}
+		})
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/roles", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyCallOptions(req, CallOptions{}.WithBearerToken("").WithHeader("Authorization", "Bearer raw"), OperationMedia{})
+	if !errors.Is(err, ErrAuthConflict) {
+		t.Fatalf("error = %v, want ErrAuthConflict before the empty-token check", err)
+	}
+}
+
+// The SDK decodes only JSON, so a media range that also allows other types is
+// rejected in every position and through every way of setting the header.
+func TestMediaRangesAreRejected(t *testing.T) {
+	api := newRequestTestClient(NewConfiguration())
+	media := OperationMedia{
+		ContentTypes: []string{"application/json"},
+		Accepts:      []string{"application/hal+json", "application/json", "application/problem+json"},
+	}
+	const defaultAccept = "application/hal+json,application/json,application/problem+json"
+	cases := []struct {
+		name string
+		opts CallOptions
+	}{
+		{name: "accept any", opts: CallOptions{}.WithAccept("*/*")},
+		{name: "accept any application type", opts: CallOptions{}.WithAccept("application/*")},
+		{name: "low-priority fallback in a list", opts: CallOptions{}.WithAccept("application/json, */*;q=0.1")},
+		{name: "excluded with q=0 through WithHeader", opts: CallOptions{}.WithHeader("accept", "application/json;q=1, */*;q=0")},
+		{name: "second header line", opts: CallOptions{}.WithHeaderValues("Accept", "application/json", "*/*")},
+		{name: "content type", opts: CallOptions{}.WithContentType("*/*")},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := api.PrepareRequest("https://example.test/roles", http.MethodGet, nil, map[string]string{
+				"Accept": defaultAccept,
+			}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ApplyCallOptions(req, test.opts, media)
+			if err == nil || !strings.Contains(err.Error(), "media range") {
+				t.Fatalf("error = %v, want a media range rejection", err)
+			}
+			if got := req.Header.Get("Accept"); got != defaultAccept {
+				t.Fatalf("a rejected call changed Accept to %q", got)
+			}
+		})
+	}
+}

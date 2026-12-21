@@ -20,6 +20,10 @@ var ErrAuthConflict = errors.New("client: per-call bearer token conflicts with p
 // more than one value. The request is not sent.
 var ErrMultipleAuthorization = errors.New("client: per-call Authorization header must contain exactly one value")
 
+// ErrEmptyAuthorization is returned when a per-call bearer token or a per-call
+// Authorization header is empty or only whitespace. The request is not sent.
+var ErrEmptyAuthorization = errors.New("client: per-call bearer token or Authorization header is empty")
+
 // OperationMedia lists the media types a generated operation declares.
 // ContentTypes come from the operation request body. Accepts come from the
 // operation response body. Empty ContentTypes means the operation does not
@@ -39,6 +43,11 @@ type headerSet struct {
 // CallOptions holds per-call overrides. The zero value changes nothing.
 // Methods return a new value and do not mutate the receiver or any shared
 // Configuration. Header maps are cloned on write so copies stay independent.
+//
+// A generated request builder's Options method stores a CallOptions value and
+// replaces every option set on that builder before, including WithContext,
+// WithHeader, and WithBearerToken. Call the builder's With methods after
+// Options to add to it.
 type CallOptions struct {
 	ctx     context.Context
 	headers *headerSet
@@ -76,12 +85,15 @@ func (o CallOptions) Header() http.Header {
 
 // WithHeader sets one header, replacing any per-call or generated values for
 // that name. Header names are compared case-insensitively. The value is not
-// appended to an existing value.
+// appended to an existing value. An empty or blank Authorization value returns
+// ErrEmptyAuthorization and the request is not sent.
 func (o CallOptions) WithHeader(name, value string) CallOptions {
 	return o.WithHeaderValues(name, value)
 }
 
 // WithHeaderValues replaces all values for name. Names are case-insensitive.
+// With no values it removes an earlier per-call value for name, and a
+// generated header of that name is sent unchanged.
 func (o CallOptions) WithHeaderValues(name string, values ...string) CallOptions {
 	cloned := cloneHeader(o.header())
 	cloned.Del(name)
@@ -95,6 +107,8 @@ func (o CallOptions) WithHeaderValues(name string, values ...string) CallOptions
 // WithBearerToken sets the bearer token used for this call only.
 // It takes precedence over the configured token. Combining it with a per-call
 // Authorization header returns ErrAuthConflict and does not send the request.
+// An empty or blank token returns ErrEmptyAuthorization and does not send the
+// request.
 func (o CallOptions) WithBearerToken(token string) CallOptions {
 	copied := token
 	o.bearer = &copied
@@ -114,7 +128,9 @@ func (o CallOptions) WithContentType(contentType string) CallOptions {
 // Every value must be a media type this client can decode and one the
 // operation declares. This client decodes JSON. Parameters such as q are
 // allowed. A JSON charset must be omitted or utf-8; charset=utf-16 is
-// rejected. A list is accepted when every entry is compatible.
+// rejected. A list is accepted when every entry is compatible. Media ranges
+// such as */* and application/* are rejected, alone or in a list, because
+// they allow types this client cannot decode.
 func (o CallOptions) WithAccept(accept string) CallOptions {
 	return o.WithHeader("Accept", accept)
 }
@@ -126,7 +142,8 @@ func (o CallOptions) WithAccept(accept string) CallOptions {
 //
 // Precedence for Authorization is: per-call bearer token, then a per-call
 // Authorization header, then the token PrepareRequest already applied from
-// Configuration. The first two together are ErrAuthConflict.
+// Configuration. The first two together are ErrAuthConflict. An empty or blank
+// per-call token or Authorization value is ErrEmptyAuthorization.
 func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia) (*http.Request, error) {
 	if req == nil {
 		return nil, errors.New("client: request is nil")
@@ -147,6 +164,11 @@ func ApplyCallOptions(req *http.Request, opts CallOptions, media OperationMedia)
 	if len(perCallAuth) > 1 {
 		closeUnsentBody(req)
 		return nil, ErrMultipleAuthorization
+	}
+	if (opts.bearer != nil && strings.TrimSpace(*opts.bearer) == "") ||
+		(len(perCallAuth) == 1 && strings.TrimSpace(perCallAuth[0]) == "") {
+		closeUnsentBody(req)
+		return nil, ErrEmptyAuthorization
 	}
 
 	// Choose the media type before the header is written onto the encoded body.
@@ -242,6 +264,9 @@ func mediaTypeAllowed(value string, declared []string, decode bool) error {
 	parsed, _, err := mime.ParseMediaType(value)
 	if err != nil {
 		return err
+	}
+	if strings.Contains(parsed, "*") {
+		return fmt.Errorf("media range %s is not supported; list the media types the operation declares", parsed)
 	}
 	if !sdkMediaType(parsed, decode) {
 		action := "encode"

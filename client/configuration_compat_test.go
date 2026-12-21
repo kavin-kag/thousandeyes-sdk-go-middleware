@@ -94,8 +94,9 @@ func TestClientAndGeneratedRequestStayComparable(t *testing.T) {
 		t.Fatal("zero APIClient values should compare equal")
 	}
 	opts := client.CallOptions{}.WithHeader("X-Request-ID", "one")
-	if opts != opts {
-		t.Fatal("a CallOptions value should compare equal to itself")
+	copied := opts
+	if opts != copied {
+		t.Fatal("a copied CallOptions value should compare equal to the original")
 	}
 	var reqLeft, reqRight usage.ApiGetEnterpriseAgentsUnitsUsageRequest
 	if reqLeft != reqRight {
