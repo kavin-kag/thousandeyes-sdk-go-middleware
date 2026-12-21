@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"sync"
@@ -14,9 +15,13 @@ import (
 )
 
 const (
-	// DefaultPeekLimit is the maximum response body PeekResponseBody will buffer.
+	// DefaultPeekLimit is the limit PeekResponseBody uses when limit is 0 or less.
 	DefaultPeekLimit = int64(1 << 20)
 )
+
+// ErrPeekLimitExceeded is returned by PeekResponseBody when the response body is
+// longer than the limit. The whole body stays readable.
+var ErrPeekLimitExceeded = errors.New("client: response body exceeds the peek limit")
 
 // middlewareHalt stops the SDK retry layer. The wrapped error is the hook
 // error returned to the caller. Its text is the wrapped error's text.
@@ -86,7 +91,7 @@ func (e *middlewareHalt) Unwrap() error {
 // the response the hook returned and an error that unwraps to the hook error.
 //
 // A hook that reads resp.Body must restore it before returning.
-// PeekResponseBody does that within DefaultPeekLimit. The SDK closes an
+// PeekResponseBody does that for a body of any size. The SDK closes an
 // unsent request body after a request-hook failure. A request hook that
 // replaces Body with a reader that does not unwrap to the previous body
 // leaves that previous body for the SDK to close. Hooks must not close
@@ -146,8 +151,18 @@ func (c *APIClient) middlewareSnapshot() []Middleware {
 	return out
 }
 
-// PeekResponseBody reads and restores a response body so generated decoding
-// still works. Bodies larger than limit are rejected and not restored.
+// PeekResponseBody returns up to limit bytes of the response body and leaves the
+// whole body readable from the start, so the SDK can still decode it. A limit of
+// 0 or less uses DefaultPeekLimit.
+//
+// A body that fits within limit is read completely and closed, and resp.Body is
+// replaced by an in-memory copy. For a longer body, PeekResponseBody returns the
+// first limit bytes and an error that matches ErrPeekLimitExceeded, and later
+// readers get those bytes followed by the rest of the original body. If reading
+// fails, it returns the bytes read so far and that error, and later readers get
+// the same bytes followed by the same error. In both of those cases, closing
+// resp.Body closes the original body. The returned bytes share memory with the
+// restored body, so do not modify them.
 func PeekResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
 		return nil, nil
@@ -155,17 +170,52 @@ func PeekResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		limit = DefaultPeekLimit
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
+	readLimit := limit
+	if readLimit < math.MaxInt64 {
+		// One extra byte shows whether the body is longer than limit.
+		readLimit++
+	}
+	original := resp.Body
+	data, err := io.ReadAll(io.LimitReader(original, readLimit))
+	switch {
+	case err != nil:
+		resp.Body = &peekedBody{Reader: io.MultiReader(bytes.NewReader(data), errorReader{err: err}), original: original}
+	case int64(len(data)) > limit:
+		resp.Body = &peekedBody{Reader: io.MultiReader(bytes.NewReader(data), original), original: original}
+		err = fmt.Errorf("%w: limit is %d bytes", ErrPeekLimitExceeded, limit)
+	default:
+		_ = original.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		resp.ContentLength = int64(len(data))
+		return data, nil
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("client: response body exceeds %d bytes", limit)
+		data = data[:limit]
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(data))
-	resp.ContentLength = int64(len(data))
-	return data, nil
+	return data, err
+}
+
+// peekedBody replays the bytes PeekResponseBody read, then the rest of the
+// original body. Unwrap lets the SDK see that it still reads the original body.
+type peekedBody struct {
+	io.Reader
+	original io.ReadCloser
+}
+
+func (b *peekedBody) Close() error {
+	return b.original.Close()
+}
+
+func (b *peekedBody) Unwrap() io.ReadCloser {
+	return b.original
+}
+
+type errorReader struct {
+	err error
+}
+
+func (r errorReader) Read([]byte) (int, error) {
+	return 0, r.err
 }
 
 func runRequestHooks(chain []Middleware, req *http.Request) error {

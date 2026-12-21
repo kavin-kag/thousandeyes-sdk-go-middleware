@@ -259,9 +259,12 @@ configuration := client.NewConfiguration().
 		},
 		ResponseFunc: func(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
 			if resp != nil {
-				if _, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit); peekErr != nil {
+				// resp.Body stays readable for the SDK, even when it is longer than the limit.
+				body, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit)
+				if peekErr != nil && !errors.Is(peekErr, client.ErrPeekLimitExceeded) {
 					return resp, peekErr
 				}
+				log.Printf("%s %s returned %d; inspected %d bytes", req.Method, req.URL.Path, resp.StatusCode, len(body))
 			}
 			return resp, err
 		},
@@ -345,9 +348,13 @@ The SDK owns the request body. Request hooks must not close it: after a
 request-hook failure the SDK closes the unsent body, and if a hook replaces
 `Body` with a reader that does not wrap the previous body, the SDK closes the
 previous one. A response hook that reads `resp.Body` must restore it.
-`PeekResponseBody` does that: it reads the body up to the limit, restores it for
-later readers, and returns the bytes. `DefaultPeekLimit` is 1 MiB. A larger body
-returns an error and is not restored.
+`PeekResponseBody` does that: it returns up to `limit` bytes of the body and
+leaves the whole body readable from the start for later readers, including the
+SDK. `DefaultPeekLimit` is 1 MiB. For a longer body it returns the first `limit`
+bytes and an error that matches `client.ErrPeekLimitExceeded`. If reading the
+body fails, it returns that error, and later readers get the same bytes followed
+by the same error. The returned bytes share memory with the restored body, so do
+not modify them.
 
 When a response hook drops a response, the SDK closes the body the caller will
 not read. Returning a new `*http.Response` whose body does not wrap the previous
