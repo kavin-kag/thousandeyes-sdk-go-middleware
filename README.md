@@ -193,6 +193,272 @@ The pager rejects `_links.next` continuations with missing, empty, duplicate,
 or previously seen cursor values instead of silently looping or restarting
 pagination.
 
+### Per-call options
+
+Generated request builders take options for a single call. They change neither
+the configuration nor other calls, and calls that reuse a builder concurrently
+stay independent:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+
+roles, response, err := rolesAPI.GetRoles().
+	WithHeader("X-Request-ID", "req-123").
+	WithBearerToken(otherToken).
+	WithAccept("application/json").
+	ExecuteContext(ctx)
+```
+
+`client.CallOptions` has the same `With...` methods, so you can build the
+options once and pass them to a builder's `Options` method. `Options` replaces
+every option set earlier on that builder, including `WithContext`, `WithHeader`,
+and `WithBearerToken`. Call the builder's `With...` methods after `Options` to
+add to it.
+
+- **Context.** `ExecuteContext(ctx)` and `WithContext(ctx)` set the context for
+  the whole call: every attempt, every SDK retry, and the waits between them.
+  Canceling the context or reaching its deadline stops the call. Without a
+  per-call context, the call uses `Configuration.Context`.
+- **Headers.** `WithHeader` and `WithHeaderValues` replace a header for this
+  call. Names are case-insensitive, and a per-call value replaces a generated
+  header of the same name.
+- **Authorization.** `WithBearerToken` replaces the configured token for this
+  call, and so does a per-call `Authorization` header. Setting both returns
+  `client.ErrAuthConflict`, a per-call `Authorization` header with more than
+  one value returns `client.ErrMultipleAuthorization`, and an empty or blank
+  bearer token or `Authorization` value returns `client.ErrEmptyAuthorization`.
+  None of these requests is sent. A request never carries two `Authorization`
+  headers.
+- **Content-Type and Accept.** `WithContentType` and `WithAccept`, or the same
+  headers set with `WithHeader`, are accepted only when the operation declares
+  the media type and the SDK can encode the request body or decode the response.
+  The SDK encodes and decodes JSON, including `application/hal+json` and
+  `application/problem+json`, as UTF-8. Parameters are allowed, such as
+  `application/json; charset=utf-8` and `q` values in an `Accept` list, but a
+  JSON charset other than UTF-8, such as `charset=utf-16`, is rejected. Media
+  ranges such as `*/*` and `application/*` are rejected, even in a list such as
+  `application/json, */*;q=0.1`, because they allow types the SDK cannot
+  decode. An operation that declares no request media type, such as a `GET` or
+  `DELETE` without a body, rejects every `Content-Type` override. An
+  incompatible override returns an error before the request is sent. Without
+  overrides, a call sends the generated `Content-Type` and the generated
+  comma-separated `Accept` list.
+- **Middleware** runs after these options on every attempt and can still change
+  any header, including `Content-Type` and `Accept`. The SDK does not validate
+  those changes.
+- **Pagination.** `Paginated` and `All` apply the options to every page. The
+  context passed to `NextPage` or `All` replaces the builder's context for each
+  page.
+
+### Middleware
+
+Middleware observes or changes each HTTP attempt the SDK sends, for example to
+add a header, record metrics, or trace a call. Register it on the configuration
+before you create the API client, or on one client:
+
+```go
+requestID := "req-123"
+configuration := client.NewConfiguration().
+	WithAuthToken(token).
+	WithMiddleware(client.MiddlewareFuncs{
+		RequestFunc: func(req *http.Request) error {
+			req.Header.Set("X-Request-ID", requestID)
+			return nil
+		},
+		ResponseFunc: func(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+			if resp != nil {
+				// resp.Body stays readable for the SDK, even when it is longer than the limit.
+				body, peekErr := client.PeekResponseBody(resp, client.DefaultPeekLimit)
+				if peekErr != nil && !errors.Is(peekErr, client.ErrPeekLimitExceeded) {
+					return resp, peekErr
+				}
+				log.Printf("%s %s returned %d; inspected %d bytes", req.Method, req.URL.Path, resp.StatusCode, len(body))
+			}
+			return resp, err
+		},
+	})
+apiClient := client.NewAPIClient(configuration)
+```
+
+`Configuration.WithMiddleware` registers hooks for the API clients you create
+from that configuration afterwards. `NewAPIClient` copies the hook list, so a
+client keeps the hooks it had when it was created. `APIClient.Use` adds hooks to
+one client and changes neither the configuration nor any other client.
+
+The hooks belong to the `*Configuration` you registered them on, not to the
+struct value. A copy made with `copied := *configuration` does not carry them,
+so call `WithMiddleware` on the copy.
+
+Known limitation: the SDK keeps a configuration that has registered middleware,
+and its hooks, for the life of the process. A configuration that never registers
+middleware is not kept. Register hooks on a configuration you create once and
+share. For a client you create per request, call `APIClient.Use`, which keeps
+nothing outside the client.
+
+The SDK does not wrap or modify your `Transport`. `NewAPIClient` puts an SDK
+HTTP client around the client you supply and shares that client's transport,
+redirect policy, cookie jar, and connection pool. Creating another API client
+from the same configuration reuses that HTTP client and does not stack retries
+or middleware. Each API client keeps the retry settings and middleware it was
+created with. If you replace `Configuration.HTTPClient` afterwards with an
+`http.Client` the SDK did not create, calls go through that client once, still
+with this API client's middleware, and without the SDK retry layer.
+
+Request hooks run in registration order. Response hooks run in reverse order,
+including after transport failures. Hooks run once for each SDK attempt,
+including each retry, on a new request clone, so a header a hook sets in one
+attempt does not carry into the next. A redirect inside one attempt does not run
+them again. Go's own client decides whether `Authorization` is copied on that
+redirect, and the SDK does not put the header back after Go removes it. See
+[Redirects and Authorization](#redirects-and-authorization).
+
+For one call, the SDK builds the request from the generated parameters and
+headers, applies the per-call options (context, headers, bearer token, and
+`Content-Type` and `Accept` validation), and then, for each attempt, runs
+request middleware, sends one HTTP attempt, runs response middleware, and makes
+the retry decision. It decodes the response last. Middleware can change
+`Content-Type` or `Accept` after validation, and the SDK does not validate those
+changes again. See [Per-call options](#per-call-options).
+
+If a request hook returns an error, later request hooks are skipped, the SDK
+does not call the transport, and it does not retry. Response hooks then run in
+reverse order, only for hooks whose request hook completed. The call returns the
+request-hook error, and `errors.Is` still reports it if an unwind hook also
+fails; the errors are joined. A response returned during that unwind is
+discarded and the SDK closes its body. That attempt was not sent, so the error
+has no `giving up after N attempt(s)` text: through the SDK HTTP client it is a
+`*url.Error` around the request-hook error.
+
+Return the error argument of a response hook unchanged to keep the normal retry
+decision. Any other non-nil error stops retries, the SDK makes one attempt, and
+`errors.Is` reports that error. A new error does not skip the remaining response
+hooks: they all still run in reverse order, and each receives the response and
+error returned by the hook closer to the transport. The hook registered first
+runs last. If any hook introduced an error, the SDK keeps the first one even
+when a later hook returns nil. A hook that receives a response or an error and
+returns a nil response with a nil error introduces `client.ErrNilHookResponse`,
+so that call also stops after one attempt.
+
+A response hook can replace the response. If no hook introduces an error, the
+call returns the replacement, and the retry decision uses the response and error
+that leave the last response hook. For example, a hook that turns a `500` into a
+`201` also ends the retries.
+
+Through the SDK HTTP client, a response that a hook pairs with an error is not
+returned: `net/http` discards a response paired with a transport error, and the
+SDK closes that body first. The call returns a nil response and the error. With
+retries enabled, the error text includes `giving up after 1 attempt(s)` and the
+error is wrapped by `*url.Error`. With retries disabled, the error is a
+`*url.Error` whose text is the hook error. If you replaced
+`Configuration.HTTPClient` with a client the SDK did not create, the call
+returns the response the hook returned and an error that unwraps to the hook
+error, with no `giving up` text. Transport and redirect failures from that
+client are the `*url.Error` values its `Do` method returns, including the
+redirect response when `CheckRedirect` fails.
+
+The SDK owns the request body. Request hooks must not close it: after a
+request-hook failure the SDK closes the unsent body, and if a hook replaces
+`Body` with a reader that does not wrap the previous body, the SDK closes the
+previous one. A response hook that reads `resp.Body` must restore it.
+`PeekResponseBody` does that: it returns up to `limit` bytes of the body and
+leaves the whole body readable from the start for later readers, including the
+SDK. `DefaultPeekLimit` is 1 MiB. For a longer body it returns the first `limit`
+bytes and an error that matches `client.ErrPeekLimitExceeded`. If reading the
+body fails, it returns that error, and later readers get the same bytes followed
+by the same error. The returned bytes share memory with the restored body, so do
+not modify them.
+
+When a response hook drops a response, the SDK closes the body the caller will
+not read. Returning a new `*http.Response` whose body does not wrap the previous
+body also discards that previous body, and the SDK closes it. Wrapping
+`resp.Body` in your own `io.ReadCloser` on the same response does not close the
+network body, so later reads still succeed. The wrapper does not need an
+`Unwrap() io.ReadCloser` method. If you replace `Body` on the same response with
+an unrelated reader, close the previous body yourself. The body returned to the
+caller stays open.
+
+`Debug` logging redacts credentials. It replaces the values of the
+`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`,
+`Api-Key`, and `X-Auth-Token` headers, and of password, secret, API key, token,
+and similar fields in JSON bodies and in query or form parameters, with
+`[REDACTED]`. That redaction applies only to the SDK's own log output. Request
+hooks see the request as it will be sent, including the real `Authorization`
+header, so middleware that logs requests or responses must not log secrets.
+
+Calls can run concurrently. `WithMiddleware` and `Use` are safe to call while
+other goroutines send requests: each attempt copies the hook list before it runs
+hooks, and the SDK holds no lock while a hook runs. Clients that already exist
+keep the hooks they copied when they were created. Hooks run concurrently for
+concurrent calls, so they must be safe for concurrent use. Each attempt has its
+own request clone, so setting a header in a request hook does not affect another
+attempt or another call.
+
+#### Logging, metrics, and tracing
+
+`Response` receives the same `*http.Request` that `Request` received for that
+attempt, so a hook can key per-attempt state, such as a start time or a trace
+span, by that request. `Response` runs for every attempt whose `Request`
+completed, so the hook can always release that state there. The following hook
+logs and times every attempt and sends the correlation ID from the call's
+context:
+
+```go
+type correlationIDKey struct{}
+
+// attemptObserver logs and times every attempt and sends the caller's
+// correlation ID with it.
+type attemptObserver struct {
+	logger  *log.Logger
+	record  func(method string, status int, elapsed time.Duration)
+	started sync.Map // *http.Request -> time.Time
+}
+
+func (o *attemptObserver) Request(req *http.Request) error {
+	if id, ok := req.Context().Value(correlationIDKey{}).(string); ok {
+		req.Header.Set("X-Correlation-ID", id)
+	}
+	o.started.Store(req, time.Now())
+	return nil
+}
+
+func (o *attemptObserver) Response(req *http.Request, resp *http.Response, err error) (*http.Response, error) {
+	var elapsed time.Duration
+	if start, ok := o.started.LoadAndDelete(req); ok {
+		elapsed = time.Since(start.(time.Time))
+	}
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	// Never log req.Header: it contains the Authorization header.
+	o.logger.Printf("%s %s status=%d elapsed=%s err=%v", req.Method, req.URL.Path, status, elapsed, err)
+	o.record(req.Method, status, elapsed)
+	return resp, err
+}
+```
+
+Register it on the client, and put the correlation ID in the context of each
+call:
+
+```go
+apiClient := client.NewAPIClient(configuration)
+apiClient.Use(&attemptObserver{
+	logger: log.Default(),
+	record: func(method string, status int, elapsed time.Duration) {
+		// Send the measurement to your metrics system.
+	},
+})
+rolesAPI := (*administrative.RolesAPIService)(&apiClient.Common)
+
+ctx := context.WithValue(context.Background(), correlationIDKey{}, "req-123")
+roles, _, err := rolesAPI.GetRoles().ExecuteContext(ctx)
+```
+
+For distributed tracing, start a span in `Request`, inject its trace headers
+into `req.Header`, keep the span keyed by the request in the same way, and end
+it in `Response`.
+
 ### Errors and retries
 
 Generated `Execute` methods return a decoded model, an `*http.Response`, and an
@@ -323,10 +589,11 @@ API client keeps the `Retry` settings it was created with, and the retry layer
 is never added twice. Other configuration fields, such as `AuthToken`, are also
 shared, so a refreshed token applies to all of them. If you replace
 `HTTPClient` through `GetConfig()` with an `http.Client` that the SDK did not
-create, requests go through that client as-is, without SDK retries. If you
-replace it with the `HTTPClient` of another configuration, which the SDK
-created, requests go through that client but use the retry settings of the API
-client that sends them, not those of the other configuration.
+create, requests go through that client once, without SDK retries; this API
+client's middleware still runs. If you replace it with the `HTTPClient` of
+another configuration, which the SDK created, requests go through that client
+but use the retry settings of the API client that sends them, not those of the
+other configuration.
 
 Timeouts apply at two levels:
 
@@ -337,27 +604,80 @@ Timeouts apply at two levels:
   waits between them, for every API client that uses the configuration. A
   context deadline does the same for a single call.
 
-With `Disabled: true`, each request is sent once through your client.
-Redirects behave as in earlier versions: if your client's `CheckRedirect`
-returns `http.ErrUseLastResponse`, the SDK still follows the redirect.
+With `Disabled: true`, each request is sent once through your client. Redirects
+are handled by the HTTP client you supply, whether retries are enabled or
+disabled; see [Redirects and Authorization](#redirects-and-authorization).
 
 If your client or its transport also retries requests, the attempts multiply.
 For example, a transport that tries each request 3 times behind the SDK's 5
 attempts can send up to 15 requests. Keep retries in one layer.
 
+#### Redirects and Authorization
+
+Go follows redirects inside the `http.Client` you supply. The default policy
+follows up to 10 redirects. Go compares each redirect target with the host of
+the original request. It copies `Authorization` to the same host, or from a
+parent domain to its subdomain. It never copies `Authorization` from a
+subdomain to its parent domain or to another host. A redirect from `example.com`
+to `api.example.com` can include `Authorization`. A redirect from
+`api.example.com` to its parent `example.com`, to a sibling such as
+`other.example.com`, or to any other host does not. The SDK does not add a
+second redirect policy and does not put `Authorization` back after Go leaves it
+off.
+
+`CheckRedirect` on your client runs before the next hop. Returning
+`http.ErrUseLastResponse` does not send that next request. Go returns the
+redirect response with its body still open and a nil error. Returning any other
+error stops the redirect and returns that error. The SDK HTTP client does not
+follow a redirect your client already finished, including when retries are
+disabled. Following it again would run request hooks a second time and can put
+`Authorization` back after Go stripped it. The retry layer's own `CheckRedirect`
+also returns `http.ErrUseLastResponse`. Up to v5.0.0, the SDK followed such a
+redirect anyway; it now returns the redirect response your client stopped at.
+
+To drop `Authorization` whenever the host changes, including a change to a
+subdomain, set `CheckRedirect` on the client you pass to the SDK:
+
+```go
+import (
+	"errors"
+	"net/http"
+	"strings"
+)
+
+httpClient := &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		// Replacing CheckRedirect removes Go's default cap, so keep it.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	},
+}
+configuration := client.NewConfiguration().WithAuthToken(token)
+configuration.HTTPClient = httpClient
+apiClient := client.NewAPIClient(configuration)
+```
+
+That client keeps its transport, timeout, cookie jar, and `CheckRedirect`.
+Middleware still runs once for the SDK attempt, not once for each redirect hop.
+
 #### Logging and observing attempts
 
 `Debug` logs the request once before it is sent and the final response once,
 not each retry attempt. Separately, the retry layer writes a line to standard
-error for each request and each retry. The SDK does not provide request or
-response middleware. To observe every attempt, for example for metrics or
-tracing, wrap the transport of a custom HTTP client; it runs once per attempt.
+error for each request and each retry. To observe every attempt, for example
+for metrics or tracing, register [middleware](#middleware); it runs once for
+each attempt. A custom transport on your own HTTP client also runs once per
+attempt.
 
 The transport of `Configuration.HTTPClient` is no longer a
 `*retryablehttp.RoundTripper`, so code that type-asserts it to set retry hooks
-such as `RequestLogHook` or `ResponseLogHook` no longer works. Use a custom
-transport as described above. Attempt-level hooks in the SDK are planned
-separately (CP-4719).
+such as `RequestLogHook` or `ResponseLogHook` no longer works. Use
+[middleware](#middleware) or a custom transport instead.
 
 ### Custom HTTP client: proxy, TLS, and timeouts
 
